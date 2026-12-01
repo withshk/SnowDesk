@@ -4,6 +4,7 @@ import Foundation
 enum InteractiveTarget: Equatable {
     case snowball(UUID)
     case snowman(UUID)
+    case snowplow(UUID)
 }
 
 struct SnapPreview {
@@ -19,6 +20,8 @@ protocol SnowWorldAudioDelegate: AnyObject {
     func playSnowPoof(intensity: Float)
     func playSnowmanChime()
     func playPop()
+    func playWaterSplash(intensity: Float)
+    func playThunder()
 }
 
 /// Complete per-screen interactive winter snow physics simulation.
@@ -32,17 +35,27 @@ final class SnowWorld {
     var orderedSurfaceIDs: [SurfaceID] = []
 
     var snowflakes: [Snowflake] = []
+    var raindrops: [Raindrop] = []
+    var rainSplashes: [RainSplashDrop] = []
+    var rainRipples: [RainRipple] = []
+    var glassDroplets: [GlassDroplet] = []
+    var glassGlints: [GlassGlint] = []
+    var activeLightning: LightningBolt?
+    var wipeSweep: WipeSweepState?
+
     var burstParticles: [BurstParticle] = []
     var sparkles: [SparkleParticle] = []
     var fallingAccessories: [FallingAccessory] = []
 
     var snowballs: [Snowball] = []
     var snowmen: [Snowman] = []
+    var snowplows: [Snowplow] = []
 
     // Interactive pointer state
     var hoveredTarget: InteractiveTarget?
     var grabbedTarget: InteractiveTarget?
     var snapPreview: SnapPreview?
+    var plowPlacementCursor: CGPoint?
     var isOptionScoopDragging: Bool = false
 
     private var lastCursorPoint: CGPoint?
@@ -57,13 +70,22 @@ final class SnowWorld {
     // Simulation timers
     private var simTime: TimeInterval = 0
     private var spawnAccumulator: Double = 0
+    private var rainSpawnAccumulator: Double = 0
+    private var glassDropletSpawnAccum: Double = 0
     private var crunchSoundCooldown: TimeInterval = 0
+    private var splashSoundCooldown: TimeInterval = 0
+    private var lightningTimer: Double = 7.0
     private(set) var currentWind: CGFloat = 0
 
     private let gravity: CGFloat = -780.0
     private let maxSnowballs = 24
     private let maxSnowmen = 10
-    private let maxBurstParticles = 280
+    private let maxSnowplows = 4
+    private let maxBurstParticles = 320
+    private let maxRainSplashes = 280
+    private let maxRainRipples = 100
+    private let maxGlassDroplets = 92
+    private let maxGlassGlints = 44
 
     var isActivelyDragging: Bool {
         grabbedTarget != nil || isOptionScoopDragging
@@ -91,7 +113,7 @@ final class SnowWorld {
 
     /// Gives the bottom/Dock a fresh welcoming light dusting right on startup so you can push & roll right away!
     func seedWelcomeDusting() {
-        for (id, surface) in surfaces where !surface.isWindow {
+        for (id, surface) in surfaces where !surface.isWindow && !surface.isWidget && !surface.isStageManager {
             let count = surface.binCount
             guard count > 6 else { continue }
             for i in 0..<count where surface.visibleMask[i] {
@@ -99,14 +121,36 @@ final class SnowWorld {
                 let baseDepth: CGFloat = (id == .dock) ? 9.5 : 13.5
                 let edgeDist = min(i, count - 1 - i)
                 let edgeScale: CGFloat = (id == .dock) ? min(1.0, CGFloat(edgeDist + 1) / 5.0) : 1.0
-                surface.heights[i] = max(surface.heights[i], (baseDepth + wave) * edgeScale)
+                surface.setImmediateHeight(at: i, value: max(surface.heights[i], (baseDepth + wave) * edgeScale))
             }
         }
     }
 
     // MARK: - Window & Ledge Sync
 
-    func syncSurfaces(with ledges: [TrackedLedge], dt: CGFloat, preferences: SnowPreferences) {
+    /// Applies 120Hz cursor-locked live drag coordinates directly to a moving window surface with zero IPC lag!
+    func applyLiveWindowDrag(surfaceID: SurfaceID, newXMin: CGFloat, newY: CGFloat, dt: CGFloat) {
+        guard let surface = surfaces[surfaceID], surface.isWindow else { return }
+        let prevX = surface.xMin
+        let prevY = surface.yLeft
+        let shed = surface.applyLiveDragPosition(newXMin: newXMin, newY: newY, dt: dt)
+
+        let dx = surface.xMin - prevX
+        let dy = surface.yLeft - prevY
+        if abs(dx) > 0.001 || abs(dy) > 0.001 {
+            applyWindowMotionToEntities(surface: surface, dx: dx, dy: dy, dt: dt)
+        }
+        for p in shed {
+            spawnBurst(x: p.x, y: p.y, vx: p.vx, vy: p.vy, radius: p.size, life: CGFloat.random(in: 2.2...3.4), canDeposit: true)
+        }
+    }
+
+    func syncSurfaces(
+        with ledges: [TrackedLedge],
+        dt: CGFloat,
+        preferences: SnowPreferences,
+        lockedWindowID: SurfaceID? = nil
+    ) {
         let isFirstSync = surfaces.isEmpty
         var activeIDs = Set<SurfaceID>()
         var nextOrder: [SurfaceID] = []
@@ -114,64 +158,94 @@ final class SnowWorld {
         for ledge in ledges {
             activeIDs.insert(ledge.id)
             nextOrder.append(ledge.id)
-            let maxDepth = ledge.isWindow
-                ? preferences.maxSnowDepth.maxWindowDepth
-                : preferences.maxSnowDepth.maxBottomDepth
+            let maxDepth: CGFloat
+            if ledge.isStageManager {
+                maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
+            } else if ledge.isWidget {
+                maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+            } else if ledge.isWindow {
+                maxDepth = preferences.maxSnowDepth.maxWindowDepth
+            } else {
+                maxDepth = preferences.maxSnowDepth.maxBottomDepth
+            }
 
             if let existing = surfaces[ledge.id] {
+                let isLocked = (lockedWindowID == ledge.id)
                 let prevX = existing.xMin
                 let prevY = existing.y
-                let shed = existing.sync(with: ledge, dt: dt, maxDepth: maxDepth)
+                let prevWidth = existing.xMax - existing.xMin
+                let shed = existing.sync(
+                    with: ledge,
+                    dt: dt,
+                    maxDepth: maxDepth,
+                    skipPositionUpdate: isLocked
+                )
 
-                // Move snowballs & snowmen riding on this moving window!
-                let dx = existing.xMin - prevX
-                let dy = existing.y - prevY
-                if ledge.isWindow && (abs(dx) > 0.01 || abs(dy) > 0.01) {
-                    applyWindowMotionToEntities(surface: existing, dx: dx, dy: dy, dt: dt)
-                }
+                if !isLocked {
+                    let dx = existing.xMin - prevX
+                    let dy = existing.y - prevY
+                    let newWidth = existing.xMax - existing.xMin
+                    let isTeleport = hypot(dx, dy) > 260 || abs(newWidth - prevWidth) > 220
+                    if ledge.isWindow && (abs(dx) > 0.01 || abs(dy) > 0.01) {
+                        if isTeleport {
+                            detachEntities(from: existing.id)
+                        } else {
+                            applyWindowMotionToEntities(surface: existing, dx: dx, dy: dy, dt: dt)
+                        }
+                    }
 
-                for p in shed {
-                    spawnBurst(x: p.x, y: p.y, vx: p.vx, vy: p.vy, radius: p.size, life: CGFloat.random(in: 2.2...3.4), canDeposit: true)
+                    for p in shed {
+                        spawnBurst(x: p.x, y: p.y, vx: p.vx, vy: p.vy, radius: p.size, life: CGFloat.random(in: 2.2...3.4), canDeposit: true)
+                    }
                 }
             } else {
                 surfaces[ledge.id] = SnowSurface(ledge: ledge)
             }
         }
 
-        // Handle closed or minimized windows: let their snow fall down into snow particles!
+        // Handle closed or switched-away windows: let their snow & glass droplets gently fall instead of vanishing abruptly!
         for (id, removedSurface) in surfaces where !activeIDs.contains(id) {
-            if removedSurface.isWindow && removedSurface.hasVisibleSnow {
+            if (removedSurface.isWindow || removedSurface.isWidget || removedSurface.isStageManager) && removedSurface.hasVisibleSnow {
                 let step = max(1, removedSurface.binCount / 22)
                 for i in stride(from: 0, to: removedSurface.binCount, by: step) {
                     let h = removedSurface.heights[i]
-                    if h > 1.5 {
+                    if h > 1.2 {
+                        let wx = removedSurface.worldX(forBin: i)
                         spawnBurst(
-                            x: removedSurface.worldX(forBin: i),
-                            y: removedSurface.y + h * 0.5,
-                            vx: CGFloat.random(in: -30...30),
-                            vy: CGFloat.random(in: -20...35),
-                            radius: min(6.0, max(2.2, h * 0.35)),
-                            life: CGFloat.random(in: 1.2...2.2),
+                            x: wx,
+                            y: removedSurface.ledgeY(atWorldX: wx) + h * 0.55,
+                            vx: CGFloat.random(in: -22...22),
+                            vy: CGFloat.random(in: -18...16),
+                            radius: min(5.6, max(2.2, h * 0.34)),
+                            life: CGFloat.random(in: 2.2...3.5),
                             canDeposit: true
                         )
                     }
                 }
             }
-            // Detach any snowballs / snowmen standing on the disappeared window so they fall gracefully
-            for ball in snowballs where ball.attachedSurfaceID == id {
-                ball.attachedSurfaceID = nil
-                ball.isGrounded = false
-            }
-            for man in snowmen where man.attachedSurfaceID == id {
-                man.attachedSurfaceID = nil
-                man.isGrounded = false
-            }
+            releaseGlassDroplets(for: id, rect: removedSurface.rect)
+            detachEntities(from: id)
             surfaces.removeValue(forKey: id)
         }
 
         orderedSurfaceIDs = nextOrder
         if isFirstSync {
             seedWelcomeDusting()
+        }
+    }
+
+    private func detachEntities(from id: SurfaceID) {
+        for ball in snowballs where ball.attachedSurfaceID == id {
+            ball.attachedSurfaceID = nil
+            ball.isGrounded = false
+        }
+        for man in snowmen where man.attachedSurfaceID == id {
+            man.attachedSurfaceID = nil
+            man.isGrounded = false
+        }
+        for plow in snowplows where plow.attachedSurfaceID == id {
+            plow.attachedSurfaceID = nil
+            plow.isGrounded = false
         }
     }
 
@@ -236,6 +310,15 @@ final class SnowWorld {
             let man = snowmen.remove(at: idx)
             shatterSnowman(man, impactVX: -surface.vx * 0.35, impactVY: 140)
         }
+
+        for plow in snowplows where plow.attachedSurfaceID == surface.id && !plow.isGrabbed {
+            plow.x += dx
+            plow.y += dy
+            if surface.vy < -280 || plow.x < surface.xMin - 8 || plow.x > surface.xMax + 8 {
+                plow.attachedSurfaceID = nil
+                plow.isGrounded = false
+            }
+        }
     }
 
     // MARK: - Main Simulation Step
@@ -249,13 +332,14 @@ final class SnowWorld {
         let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 28.0)
         simTime += Double(dt)
         crunchSoundCooldown = max(0, crunchSoundCooldown - Double(dt))
+        splashSoundCooldown = max(0, splashSoundCooldown - Double(dt))
 
         // Natural gust modulation around configured wind strength
         let baseWind = CGFloat(preferences.windStrength)
         let gust = sin(CGFloat(simTime) * 0.47) * 0.14 + sin(CGFloat(simTime) * 1.31) * 0.06
         currentWind = baseWind + gust
 
-        // Update passive cursor tracking & snow sweeping
+        // Update passive cursor tracking & snow/puddle sweeping
         updateCursorState(
             cursorLocalPoint: cursorLocalPoint,
             dt: dt,
@@ -263,33 +347,113 @@ final class SnowWorld {
             optionPressed: optionPressed
         )
 
-        // Step falling snowflakes
-        if !preferences.isMelting {
+        let isRain = (preferences.weatherMode == .rain)
+
+        // Snow spawning & update
+        if !isRain && !preferences.isMelting {
             spawnSnowflakes(dt: dt, preferences: preferences)
         }
         updateSnowflakes(dt: dt, preferences: preferences)
 
-        // Relax snowdrift heightfields (and melt if melting mode active)
+        // Rain spawning, window glass droplets, surface splashes, and lightning
+        if isRain {
+            spawnRaindrops(dt: dt, preferences: preferences)
+            spawnGlassDroplets(dt: dt, preferences: preferences)
+            if preferences.lightningEnabled {
+                updateLightningScheduler(dt: dt, preferences: preferences)
+            } else {
+                activeLightning = nil
+            }
+        } else {
+            // Gently dry wet glass reflections when back in snow mode
+            for surface in surfaces.values where surface.wetness > 0 {
+                surface.wetness = max(0, surface.wetness - dt * 0.14)
+            }
+        }
+        updateRaindrops(dt: dt, preferences: preferences)
+        updateGlassDroplets(dt: dt, isRain: isRain)
+        updateRainSplashesAndRipples(dt: dt)
+        updateGlassGlints(dt: dt)
+        updateActiveLightning(dt: dt)
+        updateWipeSweep(dt: dt)
+
+        // Relax snowdrift heightfields, slide along tilted Stage Manager cards, and melt if active/raining
         for surface in surfaces.values {
             surface.relax(dt: dt)
+            let slopeDrips = surface.stepSlopeSlide(dt: dt)
+            for drip in slopeDrips {
+                spawnBurst(
+                    x: drip.x,
+                    y: drip.y,
+                    vx: drip.vx,
+                    vy: drip.vy,
+                    radius: drip.size,
+                    life: CGFloat.random(in: 2.0...3.2),
+                    canDeposit: true
+                )
+            }
+
             if preferences.isMelting {
                 surface.melt(rate: 22.0, dt: dt)
+            } else if isRain && surface.hasVisibleSnow {
+                // Falling rain naturally washes away leftover snow!
+                surface.melt(rate: 12.0, dt: dt)
+            }
+            // Gentle ambient rain humidity ramps wet-glass reflection sheen naturally across visible windows & widgets
+            if isRain && wipeSweep == nil && (surface.isWindow || surface.isWidget || surface.isStageManager) {
+                let humidityRate: CGFloat = (preferences.intensity == .light ? 0.045 : 0.085)
+                if surface.wetness < 0.92 {
+                    surface.wetness = min(0.92, surface.wetness + dt * humidityRate)
+                }
+            }
+            // Wet moving windows or tilted Stage Manager cards shed delicate water droplets
+            if isRain && surface.wetness > 0.20 {
+                if surface.isWindow && abs(surface.vx) > 95 && CGFloat.random(in: 0...1) < min(0.65, abs(surface.vx) / 480.0) {
+                    let trailingX = surface.vx > 0 ? surface.xMin : surface.xMax
+                    spawnRainSplash(
+                        x: trailingX,
+                        y: surface.ledgeY(atWorldX: trailingX) + 1,
+                        vx: surface.vx * 0.12 + CGFloat.random(in: -35...35),
+                        vy: CGFloat.random(in: 10...65),
+                        radius: CGFloat.random(in: 1.4...2.5)
+                    )
+                } else if abs(surface.slope) > 0.03 && CGFloat.random(in: 0...1) < dt * 7.5 * surface.wetness {
+                    let downDir: CGFloat = surface.slope < 0 ? 1 : -1
+                    let cx = surface.slope < 0 ? surface.xMax : surface.xMin
+                    let cy = surface.slope < 0 ? surface.yRight : surface.yLeft
+                    spawnRainSplash(
+                        x: cx + downDir * 2,
+                        y: cy,
+                        vx: downDir * CGFloat.random(in: 18...46),
+                        vy: CGFloat.random(in: -20...10),
+                        radius: CGFloat.random(in: 1.4...2.4)
+                    )
+                }
             }
         }
 
-        if preferences.isMelting {
-            shrinkEntitiesForMelt(dt: dt)
-            let anySnowLeft = surfaces.values.contains { $0.hasVisibleSnow }
-                || !snowballs.isEmpty
-                || !snowmen.isEmpty
-            if !anySnowLeft {
-                preferences.isMelting = false
+        if preferences.isMelting || isRain {
+            let meltScale: CGFloat = preferences.isMelting ? 1.0 : 0.45
+            if !snowballs.isEmpty || !snowmen.isEmpty {
+                shrinkEntitiesForMelt(dt: dt * meltScale)
+            }
+            if preferences.isMelting {
+                let anySnowLeft = surfaces.values.contains { $0.hasVisibleSnow }
+                    || !snowballs.isEmpty
+                    || !snowmen.isEmpty
+                if !anySnowLeft {
+                    preferences.isMelting = false
+                }
             }
         }
 
-        // Step snowballs, snowmen, collisions, burst particles, sparkles, accessories
+        // Update snowplow placement preview cursor if active
+        plowPlacementCursor = preferences.isPlacingSnowplow ? cursorLocalPoint : nil
+
+        // Step snowballs, snowmen, snowplows, collisions, burst particles, sparkles, accessories
         updateSnowballs(dt: dt, preferences: preferences)
         updateSnowmen(dt: dt)
+        updateSnowplows(dt: dt)
         resolveSnowballInteractions()
         updateBurstParticles(dt: dt, preferences: preferences)
         updateSparkles(dt: dt)
@@ -359,14 +523,30 @@ final class SnowWorld {
             if f.vy < 0 && !preferences.isMelting {
                 for id in orderedSurfaceIDs.reversed() {
                     guard let surface = surfaces[id] else { continue }
-                    if surface.isWindow && f.depth < 0.32 { continue }
+                    if (surface.isWindow || surface.isWidget) && f.depth < 0.30 { continue }
+                    if surface.isStageManager && f.depth < 0.24 { continue }
                     guard f.x >= surface.xMin && f.x <= surface.xMax else { continue }
                     let topY = surface.surfaceTopY(atWorldX: f.x)
                     if prevY >= topY - 3 && f.y <= topY {
-                        let maxDepth = surface.isWindow
-                            ? preferences.maxSnowDepth.maxWindowDepth
-                            : preferences.maxSnowDepth.maxBottomDepth
-                        let amount = (0.34 + f.radius * 0.14) * accumScale
+                        // On stacked Stage Manager thumbnails & desktop widgets, allow flakes to naturally drift
+                        // past upper cards so lower stacked widgets & thumbnails also accumulate snow!
+                        if surface.isStageManager && CGFloat.random(in: 0...1) > 0.38 {
+                            continue
+                        }
+                        if surface.isWidget && CGFloat.random(in: 0...1) > 0.50 {
+                            continue
+                        }
+                        let maxDepth: CGFloat
+                        if surface.isStageManager {
+                            maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
+                        } else if surface.isWidget {
+                            maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+                        } else if surface.isWindow {
+                            maxDepth = preferences.maxSnowDepth.maxWindowDepth
+                        } else {
+                            maxDepth = preferences.maxSnowDepth.maxBottomDepth
+                        }
+                        let amount = (0.34 + f.radius * 0.14) * accumScale * ((surface.isStageManager || surface.isWidget) ? 1.35 : 1.0)
                         if surface.deposit(atWorldX: f.x, amount: amount, maxDepth: maxDepth) {
                             landed = true
                             break
@@ -451,13 +631,80 @@ final class SnowWorld {
             }
         }
 
-        // 2. Sweep & push accumulated snowdrifts along surfaces!
+        // 2. Sweep & push accumulated snowdrifts — OR wipe glass droplets & splash/part pooled rainwater puddles!
+        if preferences.weatherMode == .rain || !glassDroplets.isEmpty {
+            // 2a. Wipe water beads directly off wet windows & widgets with the cursor!
+            if speed > 45 && !glassDroplets.isEmpty {
+                let wipeRadius: CGFloat = 38.0
+                var wipedCount = 0
+                var dIdx = 0
+                while dIdx < glassDroplets.count {
+                    let d = glassDroplets[dIdx]
+                    guard let surf = surfaces[d.surfaceID] else {
+                        glassDroplets.swapAt(dIdx, glassDroplets.count - 1)
+                        glassDroplets.removeLast()
+                        continue
+                    }
+                    let wx = surf.rect.minX + d.localX
+                    let wy = surf.rect.minY + d.localY
+                    let dx = wx - pt.x
+                    let dy = wy - pt.y
+                    if dx * dx + dy * dy <= (wipeRadius + d.radius) * (wipeRadius + d.radius) {
+                        wipedCount += 1
+                        spawnRainSplash(
+                            x: wx,
+                            y: wy,
+                            vx: cursorVelocity.dx * CGFloat.random(in: 0.16...0.38) + CGFloat.random(in: -32...32),
+                            vy: cursorVelocity.dy * CGFloat.random(in: 0.12...0.30) + CGFloat.random(in: 15...75),
+                            radius: max(1.1, d.radius * 0.48)
+                        )
+                        if wipedCount <= 3 {
+                            spawnGlassGlint(x: wx, y: wy, radius: d.radius * 2.8)
+                        }
+                        glassDroplets.swapAt(dIdx, glassDroplets.count - 1)
+                        glassDroplets.removeLast()
+                    } else {
+                        dIdx += 1
+                    }
+                }
+                if wipedCount > 0 && splashSoundCooldown <= 0 {
+                    audioDelegate?.playWaterSplash(intensity: Float(min(0.65, Double(wipedCount) * 0.16 + Double(speed) / 1400.0)))
+                    splashSoundCooldown = 0.18
+                }
+            }
+
+            // 2b. Splash wet edges when cursor swishes quickly across damp ledges
+            if preferences.weatherMode == .rain {
+                for surface in surfaces.values where surface.wetness > 0.14 {
+                    guard pt.x >= surface.xMin && pt.x <= surface.xMax else { continue }
+                    let ly = surface.ledgeY(atWorldX: pt.x)
+                    if abs(pt.y - ly) <= 20 && speed > 80 {
+                        let count = min(5, max(1, Int(speed / 180.0)))
+                        for _ in 0..<count {
+                            spawnRainSplash(
+                                x: pt.x + CGFloat.random(in: -8...8),
+                                y: ly + 2,
+                                vx: cursorVelocity.dx * CGFloat.random(in: 0.18...0.45) + CGFloat.random(in: -45...45),
+                                vy: CGFloat.random(in: 65...175) + min(120, speed * 0.18),
+                                radius: CGFloat.random(in: 1.3...2.7)
+                            )
+                        }
+                        spawnRainRipple(x: pt.x, y: ly + 1, maxRadius: CGFloat.random(in: 12...26))
+                        if splashSoundCooldown <= 0 {
+                            audioDelegate?.playWaterSplash(intensity: Float(min(1.0, speed / 700.0)))
+                            splashSoundCooldown = 0.16
+                        }
+                    }
+                }
+            }
+        }
+
         var totalSwept: CGFloat = 0
         var touchedSurface: SnowSurface?
         let pushRadius: CGFloat = (isOptionScoopDragging || optionPressed || preferences.isPlayMode) ? 28.0 : 21.0
 
         for surface in surfaces.values {
-            let maxDepth = surface.isWindow
+            let maxDepth = (surface.isWindow || surface.isWidget)
                 ? preferences.maxSnowDepth.maxWindowDepth
                 : preferences.maxSnowDepth.maxBottomDepth
             let (swept, spray) = surface.pushSnow(
@@ -542,7 +789,13 @@ final class SnowWorld {
     // MARK: - Pointer Hit Testing & Grab/Drag/Throw/Right-Click
 
     func interactiveTarget(at point: CGPoint) -> InteractiveTarget? {
-        // Check snowballs topmost first
+        // Check snowplows topmost first so grabbing a running plow is effortless!
+        for plow in snowplows.reversed() {
+            if plow.contains(point: point, extraMargin: 8) {
+                return .snowplow(plow.id)
+            }
+        }
+        // Check snowballs next
         for ball in snowballs.reversed() {
             if ball.contains(point: point, extraMargin: 7) {
                 return .snowball(ball.id)
@@ -559,15 +812,42 @@ final class SnowWorld {
     func isPointNearSnow(at point: CGPoint, margin: CGFloat = 26) -> Bool {
         for surface in surfaces.values {
             guard point.x >= surface.xMin - margin && point.x <= surface.xMax + margin else { continue }
-            let h = surface.heightAt(worldX: max(surface.xMin, min(surface.xMax, point.x)))
-            if h > 1.5 && point.y >= surface.y - 12 && point.y <= surface.y + h + margin {
+            let cx = max(surface.xMin, min(surface.xMax, point.x))
+            let h = surface.heightAt(worldX: cx)
+            let baseY = surface.ledgeY(atWorldX: cx)
+            if h > 1.5 && point.y >= baseY - 12 && point.y <= baseY + h + margin {
                 return true
             }
         }
         return false
     }
 
-    func handleMouseDown(at point: CGPoint, optionPressed: Bool, playMode: Bool) -> Bool {
+    func handleMouseDown(at point: CGPoint, optionPressed: Bool, playMode: Bool, preferences: SnowPreferences) -> Bool {
+        // Snowplow placement mode: click (or click-drag-release) to drop the snowplow right here!
+        if preferences.isPlacingSnowplow {
+            if snowplows.count >= maxSnowplows {
+                snowplows.removeFirst()
+            }
+            let plow = Snowplow(
+                x: point.x,
+                y: point.y,
+                facingRight: preferences.snowplowPlacementFacingRight
+            )
+            plow.isGrabbed = true
+            plow.triggerSquash(0.12)
+            snowplows.append(plow)
+            preferences.isPlacingSnowplow = false
+            plowPlacementCursor = nil
+
+            grabbedTarget = .snowplow(plow.id)
+            hoveredTarget = .snowplow(plow.id)
+            dragOffset = .zero
+            lastDragPoint = point
+            dragVelocity = .zero
+            audioDelegate?.playPop()
+            return true
+        }
+
         if let target = interactiveTarget(at: point) {
             grabbedTarget = target
             hoveredTarget = target
@@ -594,6 +874,17 @@ final class SnowWorld {
                     man.vy = 0
                     dragOffset = CGVector(dx: man.x - point.x, dy: man.y - point.y)
                     audioDelegate?.playSnowCrunch(intensity: 0.4)
+                }
+            case .snowplow(let id):
+                if let plow = snowplows.first(where: { $0.id == id }) {
+                    plow.isGrabbed = true
+                    plow.isGrounded = false
+                    plow.attachedSurfaceID = nil
+                    plow.vx = 0
+                    plow.vy = 0
+                    plow.resetCleanupTimers()
+                    dragOffset = CGVector(dx: plow.x - point.x, dy: plow.y - point.y)
+                    audioDelegate?.playPop()
                 }
             }
             return true
@@ -659,6 +950,17 @@ final class SnowWorld {
             man.x = max(man.bottomRadius, min(bounds.width - man.bottomRadius, targetX))
             man.y = max(0, min(bounds.height - man.totalHeight, targetY))
             man.wobbleAngle = max(-0.35, min(0.35, -dragVelocity.dx * 0.0005))
+
+        case .snowplow(let id):
+            guard let plow = snowplows.first(where: { $0.id == id }) else { return }
+            let targetX = point.x + dragOffset.dx
+            let targetY = point.y + dragOffset.dy
+            plow.x = max(plow.width * 0.5, min(bounds.width - plow.width * 0.5, targetX))
+            plow.y = max(0, min(bounds.height - plow.height, targetY))
+            // Naturally orient the snowplow toward the horizontal direction you're dragging it!
+            if abs(dragVelocity.dx) > 65 {
+                plow.facingRight = dragVelocity.dx > 0
+            }
         }
     }
 
@@ -701,12 +1003,52 @@ final class SnowWorld {
                 man.vx = clampedVX * 0.55
                 man.vy = clampedVY * 0.55
             }
+
+        case .snowplow(let id):
+            if let plow = snowplows.first(where: { $0.id == id }) {
+                plow.isGrabbed = false
+                plow.resetCleanupTimers()
+                plow.vx = clampedVX * 0.32
+                plow.vy = min(350, clampedVY * 0.35)
+                plow.triggerSquash(0.10)
+            }
         }
 
         snapPreview = nil
     }
 
-    func handleRightMouseDown(at point: CGPoint) -> Bool {
+    func handleRightMouseDown(at point: CGPoint, optionPressed: Bool, preferences: SnowPreferences) -> Bool {
+        // Right-clicking while placing a snowplow flips its initial driving direction!
+        if preferences.isPlacingSnowplow {
+            preferences.snowplowPlacementFacingRight.toggle()
+            audioDelegate?.playPop()
+            return true
+        }
+
+        // Right-clicking an existing snowplow flips its direction (Option+Right-Click removes it!)
+        if let idx = snowplows.lastIndex(where: { $0.contains(point: point, extraMargin: 8) }) {
+            if optionPressed {
+                let removed = snowplows.remove(at: idx)
+                audioDelegate?.playSnowPoof(intensity: 0.4)
+                for _ in 0..<8 {
+                    spawnBurst(
+                        x: removed.x + CGFloat.random(in: -18...18),
+                        y: removed.y + CGFloat.random(in: 4...22),
+                        vx: CGFloat.random(in: -65...65),
+                        vy: CGFloat.random(in: 25...95),
+                        radius: CGFloat.random(in: 2.2...4.5),
+                        life: CGFloat.random(in: 0.4...0.8),
+                        canDeposit: false
+                    )
+                }
+            } else {
+                snowplows[idx].flipDirection()
+                snowplows[idx].resetCleanupTimers()
+                audioDelegate?.playPop()
+            }
+            return true
+        }
+
         // Right-clicking a snowman cycles its hat, scarf, and expression!
         for man in snowmen.reversed() {
             if man.contains(point: point, extraMargin: 6) {
@@ -819,11 +1161,11 @@ final class SnowWorld {
                     ball.vy = 0
                 }
 
-                // Slope rolling acceleration!
-                let leftH = surface.heightAt(worldX: max(surface.xMin, ball.x - 10))
-                let rightH = surface.heightAt(worldX: min(surface.xMax, ball.x + 10))
-                let slope = (rightH - leftH) / 20.0
-                ball.vx -= slope * 210.0 * dt
+                // Slope rolling acceleration (includes BOTH snowdrift slope AND tilted Stage Manager ledges!)
+                let leftTop = surface.surfaceTopY(atWorldX: max(surface.xMin, ball.x - 10))
+                let rightTop = surface.surfaceTopY(atWorldX: min(surface.xMax, ball.x + 10))
+                let slope = (rightTop - leftTop) / 20.0
+                ball.vx -= slope * 260.0 * dt
 
                 // Rolling friction
                 ball.vx *= pow(0.22, dt)
@@ -936,6 +1278,183 @@ final class SnowWorld {
                     man.attachedSurfaceID = .screenBottom
                 }
             }
+        }
+    }
+
+    // MARK: - Snowplow Physics & Unstoppable Bulldozing
+
+    private func updateSnowplows(dt: CGFloat) {
+        var toRemove = Set<UUID>()
+
+        for plow in snowplows {
+            plow.updateAnimation(dt: dt)
+            if plow.isGrabbed { continue }
+
+            // Gravity when airborne (drives straight off ledges and drops onto lower surfaces!)
+            if !plow.isGrounded {
+                plow.vy += gravity * dt
+            } else {
+                plow.vy += gravity * dt * 0.25
+            }
+
+            let prevY = plow.y
+            plow.x += plow.vx * dt
+            plow.y += plow.vy * dt
+
+            // Drive straight into the left/right screen edge ("wall") and disappear cleanly!
+            let exitMargin = plow.width * 0.85 + 14.0
+            if (plow.facingRight && plow.x > bounds.width + exitMargin) ||
+                (!plow.facingRight && plow.x < -exitMargin) {
+                toRemove.insert(plow.id)
+                continue
+            }
+
+            // Find rigid surface directly underneath the snowplow
+            var landedSurface: SnowSurface?
+            var bestSurfaceY: CGFloat = -.greatestFiniteMagnitude
+
+            for id in orderedSurfaceIDs {
+                guard let surface = surfaces[id] else { continue }
+                guard plow.x >= surface.xMin - 4 && plow.x <= surface.xMax + 4 else { continue }
+                let ledgeY = surface.ledgeY(atWorldX: plow.x)
+                let snowTopY = surface.surfaceTopY(atWorldX: plow.x)
+                let wasOnThis = (plow.attachedSurfaceID == id)
+
+                if (plow.vy <= 0 && prevY >= ledgeY - 14 && plow.y <= snowTopY + 8) ||
+                    (wasOnThis && plow.y <= snowTopY + 16 && plow.vy <= 25) {
+                    if ledgeY > bestSurfaceY {
+                        bestSurfaceY = ledgeY
+                        landedSurface = surface
+                    }
+                }
+            }
+
+            let dir: CGFloat = plow.facingRight ? 1.0 : -1.0
+            let bladeX = plow.bladeWorldX
+
+            if let surface = landedSurface {
+                let wasAirborne = !plow.isGrounded
+                let impact = abs(plow.vy)
+
+                let underH = min(3.0, surface.heightAt(worldX: plow.x) * 0.35)
+                plow.y = bestSurfaceY + underH
+                plow.vy = 0
+                plow.isGrounded = true
+                plow.attachedSurfaceID = surface.id
+
+                if wasAirborne && impact > 140 {
+                    plow.triggerSquash(min(0.22, impact / 1200.0))
+                    audioDelegate?.playSnowPoof(intensity: Float(min(0.6, impact / 900.0)))
+                    let scoopedOnLand = surface.scoop(atWorldX: plow.x, radius: plow.width * 0.55, strength: 0.65)
+                    if scoopedOnLand > 0.5 {
+                        for _ in 0..<8 {
+                            spawnBurst(
+                                x: plow.x + CGFloat.random(in: -22...22),
+                                y: bestSurfaceY + 4,
+                                vx: CGFloat.random(in: -95...95),
+                                vy: CGFloat.random(in: 45...135),
+                                radius: CGFloat.random(in: 2.2...4.8),
+                                life: CGFloat.random(in: 0.5...1.0),
+                                canDeposit: false
+                            )
+                        }
+                    }
+                }
+
+                // Drive relentlessly forward — never reverses at ledges!
+                let clampedBladeX = max(surface.xMin, min(surface.xMax, bladeX))
+                let snowAhead = surface.heightAt(worldX: clampedBladeX)
+                let targetSpeed = dir * (plow.cruiseSpeed / (1.0 + snowAhead * 0.020))
+                plow.vx += (targetSpeed - plow.vx) * min(1.0, dt * 9.0)
+                plow.wheelAngle -= (plow.vx * dt) / 5.5
+
+                // Carve snow right in front of the blade & launch a dramatic snow-spray fountain!
+                let scooped = surface.scoop(atWorldX: bladeX, radius: 19.0, strength: 0.88)
+                    + surface.scoop(atWorldX: plow.x + dir * 10, radius: 14.0, strength: 0.72)
+
+                if scooped > 0.2 {
+                    plow.bladeLoad = min(1.0, plow.bladeLoad + dt * 6.5)
+
+                    if crunchSoundCooldown <= 0 {
+                        audioDelegate?.playSnowCrunch(intensity: Float(min(0.85, scooped / 14.0 + 0.25)))
+                        crunchSoundCooldown = 0.13
+                    }
+
+                    let sprayCount = min(6, max(1, Int(scooped * 0.58)))
+                    for _ in 0..<sprayCount {
+                        let pvX = dir * CGFloat.random(in: 55...150) + CGFloat.random(in: -25...25)
+                        let pvY = CGFloat.random(in: 85...205) + snowAhead * 2.2
+                        spawnBurst(
+                            x: bladeX - dir * CGFloat.random(in: 0...6),
+                            y: bestSurfaceY + CGFloat.random(in: 3...max(8, snowAhead)),
+                            vx: pvX,
+                            vy: pvY,
+                            radius: CGFloat.random(in: 2.2...5.0),
+                            life: CGFloat.random(in: 0.45...0.95),
+                            canDeposit: false
+                        )
+                    }
+                } else {
+                    plow.bladeLoad = max(0, plow.bladeLoad - dt * 4.5)
+                }
+            } else {
+                // Airborne off a window/widget edge! Keep horizontal forward momentum as it drops down
+                plow.isGrounded = false
+                plow.attachedSurfaceID = nil
+                plow.bladeLoad = max(0, plow.bladeLoad - dt * 5.0)
+                let minAirSpeed = dir * (plow.cruiseSpeed * 0.85)
+                if (dir > 0 && plow.vx < minAirSpeed) || (dir < 0 && plow.vx > minAirSpeed) {
+                    plow.vx += (minAirSpeed - plow.vx) * min(1.0, dt * 4.0)
+                }
+                plow.wheelAngle -= (plow.vx * dt) / 5.5
+
+                if plow.y < 0 {
+                    plow.y = 0
+                    plow.vy = 0
+                    plow.isGrounded = true
+                    plow.attachedSurfaceID = .screenBottom
+                }
+            }
+
+            // Bulldoze straight through ANY snowballs in its path!
+            var smashedBalls = Set<UUID>()
+            for ball in snowballs where !ball.isGrabbed {
+                let dx = ball.x - bladeX
+                let dy = abs((ball.y - ball.radius) - plow.y)
+                if dy < 28 && abs(dx) < ball.radius + 16 && (dx * dir > -14) {
+                    if ball.radius < 22 {
+                        smashedBalls.insert(ball.id)
+                        shatterSnowball(ball, extraSpeed: 180)
+                        audioDelegate?.playSnowPoof(intensity: 0.55)
+                    } else {
+                        ball.vx = dir * max(260, abs(plow.vx) * 2.8)
+                        ball.vy = max(ball.vy, 130)
+                        ball.triggerSquash(0.18)
+                    }
+                }
+            }
+            if !smashedBalls.isEmpty {
+                snowballs.removeAll { smashedBalls.contains($0.id) }
+            }
+
+            // Bulldoze straight through ANY snowmen in its path — smash them into flying snow & hats!
+            var smashedMen: [Int] = []
+            for (mIdx, man) in snowmen.enumerated() where !man.isGrabbed {
+                let dx = man.x - plow.x
+                let dy = abs(man.y - plow.y)
+                if dy < 32 && abs(dx) < (plow.width * 0.5 + man.bottomRadius + 14) && (dx * dir > -10) {
+                    smashedMen.append(mIdx)
+                }
+            }
+            for mIdx in smashedMen.reversed() {
+                let man = snowmen.remove(at: mIdx)
+                shatterSnowman(man, impactVX: dir * 240, impactVY: 170)
+                plow.triggerSquash(0.08)
+            }
+        }
+
+        if !toRemove.isEmpty {
+            snowplows.removeAll { toRemove.contains($0.id) }
         }
     }
 
@@ -1240,6 +1759,545 @@ final class SnowWorld {
         ))
     }
 
+    // MARK: - Rain, Liquid Pooling, Window Glass Droplets, Reflections & Squeegee Wipe
+
+    func triggerLightning() {
+        activeLightning = LightningBolt.generate(bounds: bounds)
+        audioDelegate?.playThunder()
+    }
+
+    /// Launches a sleek top-to-bottom glossy squeegee wipe that visibly clears all
+    /// window glass droplets, wet reflections, and leftover snow!
+    func triggerWipeMoisture() {
+        let startY = bounds.height + 24
+        wipeSweep = WipeSweepState(
+            y: startY,
+            prevY: startY,
+            speed: max(1850, bounds.height * 2.15)
+        )
+        audioDelegate?.playWaterSplash(intensity: 0.55)
+    }
+
+    private func releaseGlassDroplets(for surfaceID: SurfaceID, rect: CGRect) {
+        var idx = 0
+        while idx < glassDroplets.count {
+            if glassDroplets[idx].surfaceID == surfaceID {
+                let d = glassDroplets[idx]
+                spawnRainSplash(
+                    x: rect.minX + d.localX,
+                    y: rect.minY + d.localY,
+                    vx: CGFloat.random(in: -22...22),
+                    vy: CGFloat.random(in: -30...15),
+                    radius: max(1.3, d.radius * 0.55)
+                )
+                glassDroplets.swapAt(idx, glassDroplets.count - 1)
+                glassDroplets.removeLast()
+            } else {
+                idx += 1
+            }
+        }
+    }
+
+    private func spawnRaindrops(dt: CGFloat, preferences: SnowPreferences) {
+        let widthFactor = Double(max(bounds.width, 600)) / 1000.0
+        let maxCount = Int(Double(preferences.intensity.maxRaindropsPer1000Pt) * widthFactor)
+        guard raindrops.count < maxCount else { return }
+
+        rainSpawnAccumulator += preferences.intensity.raindropsPerSecondPer1000Pt * widthFactor * Double(dt)
+        let toSpawn = min(22, Int(rainSpawnAccumulator))
+        rainSpawnAccumulator -= Double(toSpawn)
+
+        for _ in 0..<toSpawn {
+            if raindrops.count >= maxCount { break }
+            raindrops.append(Raindrop.spawn(
+                screenWidth: bounds.width,
+                spawnY: bounds.height + CGFloat.random(in: 8...48),
+                wind: currentWind,
+                intensity: preferences.intensity
+            ))
+        }
+    }
+
+    private func updateRaindrops(dt: CGFloat, preferences: SnowPreferences) {
+        let windTargetBase = currentWind * 220.0
+        let cursorPt = lastCursorPoint
+
+        var idx = 0
+        while idx < raindrops.count {
+            var drop = raindrops[idx]
+            let targetVx = windTargetBase * (0.45 + drop.depth * 0.95)
+            drop.vx += (targetVx - drop.vx) * min(1.0, dt * 4.5)
+
+            let prevY = drop.y
+            drop.x += drop.vx * dt
+            drop.y += drop.vy * dt
+
+            // Cursor umbrella splash! Moving or hovering pointer gently deflects/splashes foreground raindrops
+            if let cp = cursorPt, drop.depth > 0.45 {
+                let dx = drop.x - cp.x
+                let dy = drop.y - cp.y
+                if dx * dx + dy * dy < 16 * 16 {
+                    spawnRainSplash(
+                        x: drop.x,
+                        y: drop.y,
+                        vx: dx * 9.0 + cursorVelocity.dx * 0.25 + CGFloat.random(in: -35...35),
+                        vy: CGFloat.random(in: 45...120),
+                        radius: CGFloat.random(in: 1.1...2.2)
+                    )
+                    raindrops.swapAt(idx, raindrops.count - 1)
+                    raindrops.removeLast()
+                    continue
+                }
+            }
+
+            // Surface splash collision on windows, widgets, Stage Manager cards, Dock & screen bottom
+            var hit = false
+            for id in orderedSurfaceIDs.reversed() {
+                guard let surface = surfaces[id] else { continue }
+                if (surface.isWindow || surface.isWidget) && drop.depth < 0.34 { continue }
+                if surface.isStageManager && drop.depth < 0.38 { continue }
+                guard drop.x >= surface.xMin && drop.x <= surface.xMax else { continue }
+                if let bin = surface.binIndex(forWorldX: drop.x), !surface.visibleMask[bin] { continue }
+
+                let ly = surface.ledgeY(atWorldX: drop.x)
+                if prevY >= ly - 2 && drop.y <= ly {
+                    // Let half the drops pass through stacked widgets & Stage Manager cards so lower cards also splash!
+                    if (surface.isWidget || surface.isStageManager) && CGFloat.random(in: 0...1) > 0.52 {
+                        continue
+                    }
+
+                    surface.wetness = min(1.0, surface.wetness + 0.022)
+
+                    // Crown micro-splash droplets
+                    let splashCount = drop.depth > 0.7 ? 3 : 2
+                    for _ in 0..<splashCount {
+                        spawnRainSplash(
+                            x: drop.x + CGFloat.random(in: -2...2),
+                            y: ly + 1,
+                            vx: drop.vx * 0.15 + CGFloat.random(in: -75...75),
+                            vy: CGFloat.random(in: 55...155) * (0.55 + drop.depth * 0.55),
+                            radius: CGFloat.random(in: 1.0...2.2)
+                        )
+                    }
+                    // Expanding translucent water ripple ring
+                    if drop.depth > 0.45 && CGFloat.random(in: 0...1) < 0.60 {
+                        spawnRainRipple(x: drop.x, y: ly + 1, maxRadius: CGFloat.random(in: 9...20) * (0.6 + drop.depth * 0.5))
+                    }
+                    // Local reflective glass glint flash
+                    if drop.depth > 0.72 && CGFloat.random(in: 0...1) < 0.24 {
+                        spawnGlassGlint(x: drop.x, y: ly + 1, radius: CGFloat.random(in: 6...14))
+                    }
+                    hit = true
+                    break
+                }
+            }
+
+            if hit || drop.y < -30 || drop.x < -480 || drop.x > bounds.width + 480 {
+                raindrops.swapAt(idx, raindrops.count - 1)
+                raindrops.removeLast()
+            } else {
+                raindrops[idx] = drop
+                idx += 1
+            }
+        }
+    }
+
+    private func spawnGlassDroplets(dt: CGFloat, preferences: SnowPreferences) {
+        // Don't spawn new beads while squeegee sweep is actively wiping
+        guard wipeSweep == nil else { return }
+
+        let spawnRate: Double
+        switch preferences.intensity {
+        case .light: spawnRate = 4.0
+        case .medium: spawnRate = 8.5
+        case .heavy: spawnRate = 14.0
+        case .blizzard: spawnRate = 20.0
+        }
+        glassDropletSpawnAccum += spawnRate * Double(dt)
+        let toSpawn = min(3, Int(glassDropletSpawnAccum))
+        guard toSpawn > 0 else { return }
+        glassDropletSpawnAccum -= Double(toSpawn)
+
+        // Gather candidate glass quads (open windows, desktop widgets, 3D Stage Manager trapezoids)
+        var candidates: [(surface: SnowSurface, quad: GlassQuad, weight: CGFloat)] = []
+        var totalWeight: CGFloat = 0
+        for id in orderedSurfaceIDs {
+            guard let surface = surfaces[id], !surface.visibleGlassQuads.isEmpty else { continue }
+            for q in surface.visibleGlassQuads {
+                let area = q.approxArea
+                guard area > 1800 else { continue }
+                let w = sqrt(area) * (surface.isStageManager ? 0.65 : 1.0)
+                candidates.append((surface, q, w))
+                totalWeight += w
+            }
+        }
+        guard totalWeight > 0 else { return }
+
+        for _ in 0..<toSpawn {
+            var pick = CGFloat.random(in: 0...totalWeight)
+            var chosen = candidates[0]
+            for c in candidates {
+                pick -= c.weight
+                if pick <= 0 {
+                    chosen = c
+                    break
+                }
+            }
+
+            let surface = chosen.surface
+            let quad = chosen.quad
+            guard quad.width > 36 && quad.height > 36 else { continue }
+
+            // Sample directly inside normalized (u, v) trapezoid coordinates with generous corner/icon-safe margin!
+            let uMin: CGFloat = surface.isStageManager ? 0.14 : 0.04
+            let uMax: CGFloat = surface.isStageManager ? 0.90 : 0.96
+            let vMin: CGFloat = surface.isStageManager ? 0.14 : 0.06
+            let vMax: CGFloat = surface.isStageManager ? 0.90 : 0.94
+
+            let u: CGFloat
+            let v: CGFloat
+            if CGFloat.random(in: 0...1) < 0.56 {
+                let band = Int.random(in: 0...2)
+                if band == 0 {
+                    u = CGFloat.random(in: uMin...uMax)
+                    v = CGFloat.random(in: max(vMin, 0.68)...vMax)
+                } else if band == 1 {
+                    u = CGFloat.random(in: uMin...min(uMax, uMin + 0.22))
+                    v = CGFloat.random(in: vMin...vMax)
+                } else {
+                    u = CGFloat.random(in: max(uMin, uMax - 0.22)...uMax)
+                    v = CGFloat.random(in: vMin...vMax)
+                }
+            } else {
+                u = CGFloat.random(in: uMin...uMax)
+                v = CGFloat.random(in: vMin...vMax)
+            }
+
+            let worldPt = quad.point(u: u, v: v)
+            let localX = worldPt.x - surface.rect.minX
+            let localY = worldPt.y - surface.rect.minY
+
+            // Proportional bead radius so droplets look crisp and delicate on both full windows and miniature Stage Manager cards!
+            let newR: CGFloat
+            let maxMergeR: CGFloat
+            if surface.isStageManager {
+                newR = CGFloat.random(in: 1.5...2.9)
+                maxMergeR = 3.5
+            } else if surface.isWidget {
+                newR = CGFloat.random(in: 1.8...3.6)
+                maxMergeR = 4.4
+            } else {
+                newR = CGFloat.random(in: 2.0...4.3)
+                maxMergeR = 5.5
+            }
+
+            surface.wetness = min(1.0, surface.wetness + 0.025)
+
+            // If close to an existing droplet on the same window, merge & swell it!
+            var merged = false
+            for i in 0..<glassDroplets.count where glassDroplets[i].surfaceID == surface.id && !glassDroplets[i].isFadingOut {
+                let dx = glassDroplets[i].localX - localX
+                let dy = glassDroplets[i].localY - localY
+                if dx * dx + dy * dy < 15 * 15 {
+                    let r1 = glassDroplets[i].radius
+                    glassDroplets[i].radius = min(maxMergeR, sqrt(r1 * r1 + newR * newR * 0.52))
+                    if glassDroplets[i].radius > maxMergeR * 0.78 && glassDroplets[i].vy == 0 {
+                        glassDroplets[i].vy = -CGFloat.random(in: 22...52)
+                    }
+                    merged = true
+                    break
+                }
+            }
+
+            if !merged {
+                if glassDroplets.count >= maxGlassDroplets {
+                    glassDroplets.removeFirst()
+                }
+                let startTrickle = newR > maxMergeR * 0.72 && CGFloat.random(in: 0...1) < 0.35
+                glassDroplets.append(GlassDroplet(
+                    surfaceID: surface.id,
+                    localX: localX,
+                    localY: localY,
+                    radius: newR,
+                    vy: startTrickle ? -CGFloat.random(in: 16...38) : 0,
+                    wobblePhase: CGFloat.random(in: 0...(2 * .pi)),
+                    wobbleSpeed: CGFloat.random(in: 3.5...7.5),
+                    trail: [],
+                    fadeAlpha: 0.05,
+                    isFadingOut: false
+                ))
+            }
+        }
+    }
+
+    private func updateGlassDroplets(dt: CGFloat, isRain: Bool) {
+        guard !glassDroplets.isEmpty else { return }
+
+        var idx = 0
+        while idx < glassDroplets.count {
+            var d = glassDroplets[idx]
+            guard let surface = surfaces[d.surfaceID] else {
+                glassDroplets.swapAt(idx, glassDroplets.count - 1)
+                glassDroplets.removeLast()
+                continue
+            }
+
+            if !isRain {
+                d.isFadingOut = true
+            }
+
+            if d.isFadingOut {
+                d.fadeAlpha -= dt * 0.55
+                d.radius = max(0.8, d.radius - dt * 0.45)
+                if d.fadeAlpha <= 0.02 {
+                    glassDroplets.swapAt(idx, glassDroplets.count - 1)
+                    glassDroplets.removeLast()
+                    continue
+                }
+            } else {
+                d.fadeAlpha = min(1.0, d.fadeAlpha + dt * 3.8)
+            }
+
+            // Shaking/dragging a window briskly loosens clinging rain beads!
+            let windowShake = surface.isWindow ? hypot(surface.ax, surface.ay) : 0
+            let trickleThresh: CGFloat = surface.isStageManager ? 2.5 : (surface.isWidget ? 3.2 : 3.8)
+            if d.vy == 0 {
+                if (d.radius > trickleThresh && CGFloat.random(in: 0...1) < dt * (d.radius - trickleThresh + 0.3) * 0.65) ||
+                    (windowShake > 1800 && CGFloat.random(in: 0...1) < dt * 8.0) {
+                    d.vy = -CGFloat.random(in: 22...50)
+                }
+            } else {
+                // Organic gravity-driven trickle with subtle stick-slip & horizontal wobble
+                d.wobblePhase += d.wobbleSpeed * dt
+                let accelY: CGFloat = -(38.0 + d.radius * 11.0)
+                d.vy = max(-155.0, d.vy + accelY * dt)
+                // Gentle wind & sinusoidal wobble along window glass
+                let vxWobble = sin(d.wobblePhase) * 12.0 + currentWind * 9.0
+                d.localX += vxWobble * dt
+                d.localY += d.vy * dt
+
+                // Append glossy wet trail point behind moving bead
+                let curPt = CGPoint(x: d.localX, y: d.localY)
+                if let last = d.trail.last {
+                    if hypot(curPt.x - last.x, curPt.y - last.y) >= 6.5 {
+                        d.trail.append(curPt)
+                        if d.trail.count > 12 { d.trail.removeFirst() }
+                    }
+                } else {
+                    d.trail.append(curPt)
+                }
+
+                // Slightly lose micro-film into the trail; small droplets eventually stick again
+                let minR: CGFloat = surface.isStageManager ? 1.4 : 1.9
+                d.radius = max(minR, d.radius - dt * 0.08)
+                if d.radius < minR + 0.55 && CGFloat.random(in: 0...1) < dt * 1.4 {
+                    d.vy *= 0.25
+                    if abs(d.vy) < 8 { d.vy = 0 }
+                }
+            }
+
+            let worldPt = CGPoint(x: surface.rect.minX + d.localX, y: surface.rect.minY + d.localY)
+
+            // Reached bottom of glass quad or moved into an occluded zone -> drip off cleanly!
+            if !surface.isPointInVisibleGlass(worldPt, margin: d.radius + 3.0) {
+                if d.vy < -10 {
+                    spawnRainSplash(
+                        x: worldPt.x,
+                        y: worldPt.y,
+                        vx: CGFloat.random(in: -14...14) + surface.vx * 0.12,
+                        vy: min(-20, d.vy * 0.45),
+                        radius: max(1.2, d.radius * 0.48)
+                    )
+                }
+                glassDroplets.swapAt(idx, glassDroplets.count - 1)
+                glassDroplets.removeLast()
+                continue
+            }
+
+            glassDroplets[idx] = d
+            idx += 1
+        }
+
+        // Merge trickling droplets with any smaller bead they run into!
+        if glassDroplets.count >= 2 {
+            var removeIndices = Set<Int>()
+            for i in 0..<glassDroplets.count {
+                if removeIndices.contains(i) || glassDroplets[i].vy == 0 { continue }
+                let a = glassDroplets[i]
+                let surf = surfaces[a.surfaceID]
+                let capR: CGFloat = (surf?.isStageManager == true) ? 3.6 : ((surf?.isWidget == true) ? 4.5 : 5.6)
+                for j in 0..<glassDroplets.count where j != i && !removeIndices.contains(j) {
+                    let b = glassDroplets[j]
+                    guard a.surfaceID == b.surfaceID else { continue }
+                    let dx = a.localX - b.localX
+                    let dy = a.localY - b.localY
+                    let reach = (a.radius + b.radius) * 1.12
+                    if dx * dx + dy * dy <= reach * reach {
+                        glassDroplets[i].radius = min(capR, sqrt(a.radius * a.radius + b.radius * b.radius * 0.58))
+                        glassDroplets[i].vy = max(-165, min(a.vy, b.vy) - 16)
+                        removeIndices.insert(j)
+                    }
+                }
+            }
+            if !removeIndices.isEmpty {
+                for i in removeIndices.sorted(by: >) {
+                    glassDroplets.remove(at: i)
+                }
+            }
+        }
+    }
+
+    private func spawnGlassGlint(x: CGFloat, y: CGFloat, radius: CGFloat) {
+        if glassGlints.count >= maxGlassGlints {
+            glassGlints.removeFirst()
+        }
+        let life = CGFloat.random(in: 0.18...0.34)
+        glassGlints.append(GlassGlint(x: x, y: y, radius: radius, life: life, maxLife: life))
+    }
+
+    private func updateGlassGlints(dt: CGFloat) {
+        var idx = 0
+        while idx < glassGlints.count {
+            var g = glassGlints[idx]
+            g.life -= dt
+            if g.life <= 0 {
+                glassGlints.swapAt(idx, glassGlints.count - 1)
+                glassGlints.removeLast()
+            } else {
+                glassGlints[idx] = g
+                idx += 1
+            }
+        }
+    }
+
+    private func updateWipeSweep(dt: CGFloat) {
+        guard var sweep = wipeSweep else { return }
+        sweep.prevY = sweep.y
+        sweep.y -= sweep.speed * dt
+
+        // Wipe every glass droplet above the sweeping squeegee bar!
+        var dIdx = 0
+        while dIdx < glassDroplets.count {
+            let d = glassDroplets[dIdx]
+            let wy = (surfaces[d.surfaceID]?.rect.minY ?? 0) + d.localY
+            if wy >= sweep.y {
+                let wx = (surfaces[d.surfaceID]?.rect.minX ?? 0) + d.localX
+                spawnGlassGlint(x: wx, y: wy, radius: d.radius * 2.4)
+                glassDroplets.swapAt(dIdx, glassDroplets.count - 1)
+                glassDroplets.removeLast()
+            } else {
+                dIdx += 1
+            }
+        }
+
+        // Wipe wetness and snow from every surface crossed by the squeegee!
+        for surface in surfaces.values {
+            let surfTop = max(surface.yLeft, surface.yRight)
+            if surfTop >= sweep.y || (surface.id == .screenBottom && sweep.y <= 16) {
+                if surface.wetness > 0.05 {
+                    surface.clearWater()
+                }
+                if surface.hasVisibleSnow {
+                    surface.clear()
+                }
+            }
+        }
+
+        // Clean ripples & splashes passed by the wiper
+        rainRipples.removeAll { $0.y >= sweep.y }
+        rainSplashes.removeAll { $0.y >= sweep.y }
+
+        if sweep.y < -36 {
+            for surface in surfaces.values {
+                surface.clearWater()
+            }
+            glassDroplets.removeAll()
+            rainRipples.removeAll()
+            wipeSweep = nil
+        } else {
+            wipeSweep = sweep
+        }
+    }
+
+    private func spawnRainSplash(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, radius: CGFloat) {
+        if rainSplashes.count >= maxRainSplashes {
+            rainSplashes.removeFirst()
+        }
+        let life = CGFloat.random(in: 0.22...0.48)
+        rainSplashes.append(RainSplashDrop(
+            x: x, y: y, vx: vx, vy: vy, radius: radius, life: life, maxLife: life
+        ))
+    }
+
+    private func spawnRainRipple(x: CGFloat, y: CGFloat, maxRadius: CGFloat) {
+        if rainRipples.count >= maxRainRipples {
+            rainRipples.removeFirst()
+        }
+        let life = CGFloat.random(in: 0.28...0.52)
+        rainRipples.append(RainRipple(
+            x: x, y: y, radius: 2.0, maxRadius: maxRadius, life: life, maxLife: life
+        ))
+    }
+
+    private func updateRainSplashesAndRipples(dt: CGFloat) {
+        var sIdx = 0
+        while sIdx < rainSplashes.count {
+            var s = rainSplashes[sIdx]
+            s.life -= dt
+            s.vy += gravity * 0.95 * dt
+            s.x += s.vx * dt
+            s.y += s.vy * dt
+            if s.life <= 0 || s.y < -15 {
+                rainSplashes.swapAt(sIdx, rainSplashes.count - 1)
+                rainSplashes.removeLast()
+            } else {
+                rainSplashes[sIdx] = s
+                sIdx += 1
+            }
+        }
+
+        var rIdx = 0
+        while rIdx < rainRipples.count {
+            var r = rainRipples[rIdx]
+            r.life -= dt
+            r.radius = 2.0 + (r.maxRadius - 2.0) * r.progress
+            if r.life <= 0 {
+                rainRipples.swapAt(rIdx, rainRipples.count - 1)
+                rainRipples.removeLast()
+            } else {
+                rainRipples[rIdx] = r
+                rIdx += 1
+            }
+        }
+    }
+
+    private func updateLightningScheduler(dt: CGFloat, preferences: SnowPreferences) {
+        guard preferences.lightningEnabled else { return }
+        // Only trigger natural lightning in medium/heavy/storm rain (or very rare in drizzle)
+        let rateScale: Double
+        switch preferences.intensity {
+        case .light: rateScale = 0.22
+        case .medium: rateScale = 0.55
+        case .heavy: rateScale = 1.0
+        case .blizzard: rateScale = 1.85
+        }
+        lightningTimer -= Double(dt) * rateScale
+        if lightningTimer <= 0 {
+            triggerLightning()
+            lightningTimer = Double.random(in: 9.0...19.0)
+        }
+    }
+
+    private func updateActiveLightning(dt: CGFloat) {
+        guard var bolt = activeLightning else { return }
+        bolt.life -= dt
+        if bolt.life <= 0 {
+            activeLightning = nil
+        } else {
+            activeLightning = bolt
+        }
+    }
+
     // MARK: - Burst Particles, Sparkles & Falling Accessories
 
     private func spawnBurst(
@@ -1304,9 +2362,16 @@ final class SnowWorld {
                     guard p.x >= surface.xMin && p.x <= surface.xMax else { continue }
                     let topY = surface.surfaceTopY(atWorldX: p.x)
                     if prevY >= topY - 4 && p.y <= topY {
-                        let maxDepth = surface.isWindow
-                            ? preferences.maxSnowDepth.maxWindowDepth
-                            : preferences.maxSnowDepth.maxBottomDepth
+                        let maxDepth: CGFloat
+                        if surface.isStageManager {
+                            maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
+                        } else if surface.isWidget {
+                            maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+                        } else if surface.isWindow {
+                            maxDepth = preferences.maxSnowDepth.maxWindowDepth
+                        } else {
+                            maxDepth = preferences.maxSnowDepth.maxBottomDepth
+                        }
                         _ = surface.deposit(atWorldX: p.x, amount: p.radius * 0.42, maxDepth: maxDepth)
                         settled = true
                         break
@@ -1388,6 +2453,12 @@ final class SnowWorld {
         }
         snowballs.removeAll()
         snowmen.removeAll()
+        snowplows.removeAll()
+        rainSplashes.removeAll()
+        rainRipples.removeAll()
+        glassDroplets.removeAll()
+        glassGlints.removeAll()
+        wipeSweep = nil
         burstParticles.removeAll()
         fallingAccessories.removeAll()
         grabbedTarget = nil

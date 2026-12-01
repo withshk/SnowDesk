@@ -31,6 +31,7 @@ public sealed class TrackedLedge
     public List<(double Start, double End)> VisibleSpans { get; }
     public bool IsWindow { get; }
     public double TopClearance { get; }
+    public List<Rect> VisibleGlassRects { get; }
 
     public TrackedLedge(
         SurfaceID id,
@@ -40,7 +41,8 @@ public sealed class TrackedLedge
         Rect rect,
         List<(double Start, double End)> visibleSpans,
         bool isWindow,
-        double topClearance)
+        double topClearance,
+        List<Rect>? visibleGlassRects = null)
     {
         Id = id;
         XMin = xMin;
@@ -50,6 +52,7 @@ public sealed class TrackedLedge
         VisibleSpans = visibleSpans;
         IsWindow = isWindow;
         TopClearance = topClearance;
+        VisibleGlassRects = visibleGlassRects ?? new List<Rect>();
     }
 }
 
@@ -238,6 +241,16 @@ public sealed class Win32WindowTracker
                         double effectiveY = rawClearance < 6 ? Math.Min(topY - 5, ceilingY - 8) : topY - 1;
                         double effectiveClearance = Math.Max(14, rawClearance);
 
+                        // Compute exact unoccluded glass rects (in Y-up screen-local DIPs) for rain droplets & glass reflections
+                        var screenClip = new Rect(0, bottomTaskbarDip, localW, Math.Max(1, ceilingY - bottomTaskbarDip));
+                        var winGlass = Rect.Intersect(
+                            new Rect(r.X + 2, r.Y + 2, Math.Max(0, r.Width - 4), Math.Max(0, r.Height - 4)),
+                            screenClip
+                        );
+                        var glassRects = (!winGlass.IsEmpty && winGlass.Width >= 24 && winGlass.Height >= 24)
+                            ? SubtractRects(new List<Rect> { winGlass }, occluders)
+                            : new List<Rect>();
+
                         ledges.Add(new TrackedLedge(
                             id: SurfaceID.Window(win.Hwnd),
                             xMin: xMin,
@@ -246,7 +259,8 @@ public sealed class Win32WindowTracker
                             rect: r,
                             visibleSpans: spans,
                             isWindow: true,
-                            topClearance: effectiveClearance
+                            topClearance: effectiveClearance,
+                            visibleGlassRects: glassRects
                         ));
                         added++;
                     }
@@ -257,6 +271,49 @@ public sealed class Win32WindowTracker
         }
 
         return new ScreenWindowSnapshot(ledges, hasFullScreen, bottomTaskbarDip);
+    }
+
+    private static List<Rect> SubtractRects(List<Rect> initial, List<Rect> occluders)
+    {
+        var rects = initial;
+        foreach (var cut in occluders)
+        {
+            if (rects.Count == 0) break;
+            var next = new List<Rect>(rects.Count + 2);
+            foreach (var r in rects)
+            {
+                var inter = Rect.Intersect(r, cut);
+                if (inter.IsEmpty || inter.Width <= 1 || inter.Height <= 1)
+                {
+                    next.Add(r);
+                    continue;
+                }
+                double rMaxY = r.Y + r.Height;
+                double iMaxY = inter.Y + inter.Height;
+                double rMaxX = r.X + r.Width;
+                double iMaxX = inter.X + inter.Width;
+
+                if (rMaxY > iMaxY + 20)
+                    next.Add(new Rect(r.X, iMaxY, r.Width, rMaxY - iMaxY));
+                if (inter.Y > r.Y + 20)
+                    next.Add(new Rect(r.X, r.Y, r.Width, inter.Y - r.Y));
+                if (inter.X > r.X + 20)
+                    next.Add(new Rect(r.X, inter.Y, inter.X - r.X, inter.Height));
+                if (rMaxX > iMaxX + 20)
+                    next.Add(new Rect(iMaxX, inter.Y, rMaxX - iMaxX, inter.Height));
+            }
+            if (next.Count > 12)
+            {
+                next.Sort((a, b) => (b.Width * b.Height).CompareTo(a.Width * a.Height));
+                rects = next.GetRange(0, 12);
+            }
+            else
+            {
+                rects = next;
+            }
+        }
+        rects.RemoveAll(r => r.Width < 24 || r.Height < 24);
+        return rects;
     }
 
     private static List<(double, double)> SubtractInterval(List<(double, double)> spans, double cutA, double cutB)

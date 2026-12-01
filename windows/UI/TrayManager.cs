@@ -21,21 +21,35 @@ public sealed class TrayManager : IDisposable
     public TrayManager(
         SnowPreferences preferences,
         Action onSummonSnowball,
+        Action onPlaceSnowplow,
+        Action onTriggerLightning,
         Action onMeltSnow,
         Action onClearSnow,
         Action onQuit)
     {
         _preferences = preferences;
-        _panel = new ControlPanelWindow(preferences, onSummonSnowball, onMeltSnow, onClearSnow, onQuit);
+        _panel = new ControlPanelWindow(
+            preferences,
+            onSummonSnowball,
+            onPlaceSnowplow,
+            onTriggerLightning,
+            onMeltSnow,
+            onClearSnow,
+            onQuit
+        );
         _icon = LoadAppIcon();
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("SnowDesk 설정 열기", null, (_, _) => TogglePanel());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("❄️ 눈 모드로 전환", null, (_, _) => _preferences.WeatherMode = WeatherMode.Snow);
+        menu.Items.Add("🌧️ 비 모드로 전환", null, (_, _) => _preferences.WeatherMode = WeatherMode.Rain);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("제설차 놓기 (Ctrl+Shift+T)", null, (_, _) => onPlaceSnowplow());
         menu.Items.Add("눈놀이 모드 전환 (Ctrl+Shift+S)", null, (_, _) => _preferences.IsPlayMode = !_preferences.IsPlayMode);
         menu.Items.Add("일시정지 / 재개 (Ctrl+Shift+P)", null, (_, _) => _preferences.IsPaused = !_preferences.IsPaused);
         menu.Items.Add("눈덩이 소환", null, (_, _) => onSummonSnowball());
-        menu.Items.Add("눈 녹이기 (Ctrl+Shift+C)", null, (_, _) => onMeltSnow());
+        menu.Items.Add("녹이기 / 물기 닦기 (Ctrl+Shift+C)", null, (_, _) => onMeltSnow());
         menu.Items.Add("모두 치우기", null, (_, _) => onClearSnow());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("SnowDesk 종료", null, (_, _) => onQuit());
@@ -43,7 +57,7 @@ public sealed class TrayManager : IDisposable
         _notifyIcon = new NotifyIcon
         {
             Icon = _icon,
-            Text = "SnowDesk — 데스크톱 눈놀이",
+            Text = "SnowDesk — 데스크톱 눈·비 오버레이",
             Visible = true,
             ContextMenuStrip = menu
         };
@@ -51,9 +65,7 @@ public sealed class TrayManager : IDisposable
         _notifyIcon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left)
-            {
                 TogglePanel();
-            }
         };
     }
 
@@ -72,14 +84,9 @@ public sealed class TrayManager : IDisposable
             var asm = Assembly.GetExecutingAssembly();
             using Stream? stream = asm.GetManifestResourceStream("SnowDesk.Resources.AppIcon.ico");
             if (stream != null)
-            {
                 return new Icon(stream);
-            }
         }
-        catch
-        {
-            // Fall back to system icon
-        }
+        catch { }
         return SystemIcons.Application;
     }
 

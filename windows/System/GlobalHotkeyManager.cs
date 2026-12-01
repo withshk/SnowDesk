@@ -7,12 +7,13 @@ public enum HotkeyAction
 {
     TogglePlayMode = 1,
     TogglePause = 2,
-    MeltSnow = 3
+    MeltSnow = 3,
+    PlaceSnowplow = 4
 }
 
 /// <summary>
 /// Registers global Windows hotkeys via RegisterHotKey (zero admin permissions needed):
-/// Ctrl+Shift+S (Play Mode), Ctrl+Shift+P (Pause/Resume), Ctrl+Shift+C (Melt Snow).
+/// Ctrl+Shift+S (Play Mode), Ctrl+Shift+P (Pause/Resume), Ctrl+Shift+C (Melt/Wipe), Ctrl+Shift+T (Snowplow).
 /// </summary>
 public sealed class GlobalHotkeyManager : IDisposable
 {
@@ -37,6 +38,7 @@ public sealed class GlobalHotkeyManager : IDisposable
         NativeMethods.RegisterHotKey(_hwndSource.Handle, (int)HotkeyAction.TogglePlayMode, mods, (uint)'S');
         NativeMethods.RegisterHotKey(_hwndSource.Handle, (int)HotkeyAction.TogglePause, mods, (uint)'P');
         NativeMethods.RegisterHotKey(_hwndSource.Handle, (int)HotkeyAction.MeltSnow, mods, (uint)'C');
+        NativeMethods.RegisterHotKey(_hwndSource.Handle, (int)HotkeyAction.PlaceSnowplow, mods, (uint)'T');
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -61,6 +63,7 @@ public sealed class GlobalHotkeyManager : IDisposable
         NativeMethods.UnregisterHotKey(_hwndSource.Handle, (int)HotkeyAction.TogglePlayMode);
         NativeMethods.UnregisterHotKey(_hwndSource.Handle, (int)HotkeyAction.TogglePause);
         NativeMethods.UnregisterHotKey(_hwndSource.Handle, (int)HotkeyAction.MeltSnow);
+        NativeMethods.UnregisterHotKey(_hwndSource.Handle, (int)HotkeyAction.PlaceSnowplow);
         _hwndSource.RemoveHook(WndProc);
         _hwndSource.Dispose();
     }

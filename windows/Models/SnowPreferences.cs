@@ -6,6 +6,12 @@ using System.Text.Json;
 
 namespace SnowDesk.Models;
 
+public enum WeatherMode
+{
+    Snow = 0,
+    Rain = 1
+}
+
 public enum SnowIntensity
 {
     Light = 0,
@@ -23,13 +29,47 @@ public enum SnowDepthPreset
 
 public static class SnowEnumExtensions
 {
-    public static string Label(this SnowIntensity intensity) => intensity switch
+    public static string Label(this SnowIntensity intensity) => intensity.Label(WeatherMode.Snow);
+
+    public static string Label(this SnowIntensity intensity, WeatherMode mode)
     {
-        SnowIntensity.Light => "잔잔함",
-        SnowIntensity.Medium => "보통",
-        SnowIntensity.Heavy => "함박눈",
-        SnowIntensity.Blizzard => "폭설",
-        _ => "보통"
+        if (mode == WeatherMode.Rain)
+        {
+            return intensity switch
+            {
+                SnowIntensity.Light => "가랑비",
+                SnowIntensity.Medium => "보통비",
+                SnowIntensity.Heavy => "장대비",
+                SnowIntensity.Blizzard => "폭우",
+                _ => "보통비"
+            };
+        }
+        return intensity switch
+        {
+            SnowIntensity.Light => "잔잔함",
+            SnowIntensity.Medium => "보통",
+            SnowIntensity.Heavy => "함박눈",
+            SnowIntensity.Blizzard => "폭설",
+            _ => "보통"
+        };
+    }
+
+    public static double RaindropsPerSecondPer1000Pt(this SnowIntensity intensity) => intensity switch
+    {
+        SnowIntensity.Light => 65,
+        SnowIntensity.Medium => 155,
+        SnowIntensity.Heavy => 290,
+        SnowIntensity.Blizzard => 460,
+        _ => 155
+    };
+
+    public static int MaxRaindropsPer1000Pt(this SnowIntensity intensity) => intensity switch
+    {
+        SnowIntensity.Light => 95,
+        SnowIntensity.Medium => 210,
+        SnowIntensity.Heavy => 360,
+        SnowIntensity.Blizzard => 540,
+        _ => 210
     };
 
     public static double FlakesPerSecondPer1000Pt(this SnowIntensity intensity) => intensity switch
@@ -88,6 +128,8 @@ public sealed class SnowPreferences : INotifyPropertyChanged
 {
     private sealed class PersistedData
     {
+        public WeatherMode WeatherMode { get; set; } = WeatherMode.Snow;
+        public bool LightningEnabled { get; set; } = true;
         public bool BehindWindows { get; set; }
         public SnowIntensity Intensity { get; set; } = SnowIntensity.Medium;
         public double WindStrength { get; set; } = 0.12;
@@ -109,6 +151,10 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     private bool _isPaused;
     private bool _isPlayMode;
     private bool _isMelting;
+    private bool _isPlacingSnowplow;
+    private bool _snowplowPlacementFacingRight = true;
+    private WeatherMode _weatherMode = WeatherMode.Snow;
+    private bool _lightningEnabled = true;
     private bool _behindWindows;
     private SnowIntensity _intensity = SnowIntensity.Medium;
     private double _windStrength = 0.12;
@@ -122,6 +168,7 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     private bool _isLowPowerActive;
     private int _activeSnowballCount;
     private int _activeSnowmanCount;
+    private int _activeSnowplowCount;
 
     public bool IsPaused
     {
@@ -139,6 +186,30 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     {
         get => _isMelting;
         set => SetField(ref _isMelting, value, persist: false);
+    }
+
+    public bool IsPlacingSnowplow
+    {
+        get => _isPlacingSnowplow;
+        set => SetField(ref _isPlacingSnowplow, value, persist: false);
+    }
+
+    public bool SnowplowPlacementFacingRight
+    {
+        get => _snowplowPlacementFacingRight;
+        set => SetField(ref _snowplowPlacementFacingRight, value, persist: false);
+    }
+
+    public WeatherMode WeatherMode
+    {
+        get => _weatherMode;
+        set => SetField(ref _weatherMode, value, persist: true);
+    }
+
+    public bool LightningEnabled
+    {
+        get => _lightningEnabled;
+        set => SetField(ref _lightningEnabled, value, persist: true);
     }
 
     public bool BehindWindows
@@ -213,6 +284,12 @@ public sealed class SnowPreferences : INotifyPropertyChanged
         set => SetField(ref _activeSnowmanCount, value, persist: false);
     }
 
+    public int ActiveSnowplowCount
+    {
+        get => _activeSnowplowCount;
+        set => SetField(ref _activeSnowplowCount, value, persist: false);
+    }
+
     public SnowPreferences()
     {
         Load();
@@ -234,6 +311,8 @@ public sealed class SnowPreferences : INotifyPropertyChanged
             string json = File.ReadAllText(ConfigPath);
             PersistedData? data = JsonSerializer.Deserialize<PersistedData>(json);
             if (data == null) return;
+            _weatherMode = data.WeatherMode;
+            _lightningEnabled = data.LightningEnabled;
             _behindWindows = data.BehindWindows;
             _intensity = data.Intensity;
             _windStrength = Math.Clamp(data.WindStrength, -1.0, 1.0);
@@ -257,6 +336,8 @@ public sealed class SnowPreferences : INotifyPropertyChanged
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var data = new PersistedData
             {
+                WeatherMode = _weatherMode,
+                LightningEnabled = _lightningEnabled,
                 BehindWindows = _behindWindows,
                 Intensity = _intensity,
                 WindStrength = _windStrength,

@@ -6,8 +6,9 @@ using SnowDesk.SystemNative;
 namespace SnowDesk.Physics;
 
 /// <summary>
-/// 1D heightfield snow surface (screen bottom, Taskbar, or an open application window top edge)
-/// with angle-of-repose relaxation, lateral cursor pushing, and natural inertial trailing-edge snow cascade.
+/// Dual-buffer organic 1D heightfield snow surface (screen bottom, Taskbar, or open window top edge)
+/// with buttery-soft TargetHeights -> Heights growth, lateral cursor pushing, inertial trailing-edge
+/// snow cascade, and wet-glass reflection state for Rain mode.
 /// </summary>
 public sealed class SnowSurface
 {
@@ -21,6 +22,7 @@ public sealed class SnowSurface
     public double Y { get; private set; }
     public Rect Rect { get; private set; }
     public double TopClearance { get; private set; }
+    public List<Rect> VisibleGlassRects { get; private set; }
 
     public double Vx { get; private set; }
     public double Vy { get; private set; }
@@ -28,10 +30,12 @@ public sealed class SnowSurface
     public double Ay { get; private set; }
 
     public double SnowSlipVel { get; private set; }
+    public double Wetness { get; set; }
     private double _spillAccumLeft;
     private double _spillAccumRight;
 
     public double[] Heights { get; private set; }
+    public double[] TargetHeights { get; private set; }
     public bool[] VisibleMask { get; private set; }
     private double[] _organicBias;
 
@@ -46,9 +50,11 @@ public sealed class SnowSurface
         Y = ledge.Y;
         Rect = ledge.Rect;
         TopClearance = ledge.TopClearance;
+        VisibleGlassRects = ledge.VisibleGlassRects;
 
         int count = Math.Max(4, (int)Math.Ceiling((ledge.XMax - ledge.XMin) / BinWidth) + 1);
         Heights = new double[count];
+        TargetHeights = new double[count];
         VisibleMask = new bool[count];
         _organicBias = BuildOrganicBias(count);
         UpdateVisibleMask(ledge.VisibleSpans);
@@ -59,10 +65,17 @@ public sealed class SnowSurface
         var arr = new double[count];
         for (int i = 0; i < count; i++)
         {
-            double t = i * 0.23;
-            arr[i] = 0.88 + 0.12 * Math.Sin(t) + 0.06 * Math.Cos(t * 2.17);
+            double t = i * 0.19;
+            arr[i] = 0.86 + 0.14 * Math.Sin(t) + 0.08 * Math.Cos(t * 2.13);
         }
         return arr;
+    }
+
+    public void SetImmediateHeight(int bin, double value)
+    {
+        if (bin < 0 || bin >= Heights.Length) return;
+        Heights[bin] = value;
+        TargetHeights[bin] = value;
     }
 
     public List<ShedSnowParticle> Sync(TrackedLedge ledge, double dt, double maxDepth, Random rng)
@@ -89,13 +102,18 @@ public sealed class SnowSurface
         Y = ledge.Y;
         Rect = ledge.Rect;
         TopClearance = ledge.TopClearance;
+        VisibleGlassRects = ledge.VisibleGlassRects;
 
         int targetCount = Math.Max(4, (int)Math.Ceiling(newWidth / BinWidth) + 1);
         if (targetCount != Heights.Length)
         {
-            var resized = new double[targetCount];
-            Array.Copy(Heights, resized, Math.Min(Heights.Length, targetCount));
-            Heights = resized;
+            var resizedH = new double[targetCount];
+            var resizedT = new double[targetCount];
+            int copyCount = Math.Min(Heights.Length, targetCount);
+            Array.Copy(Heights, resizedH, copyCount);
+            Array.Copy(TargetHeights, resizedT, copyCount);
+            Heights = resizedH;
+            TargetHeights = resizedT;
             VisibleMask = new bool[targetCount];
             _organicBias = BuildOrganicBias(targetCount);
         }
@@ -109,11 +127,17 @@ public sealed class SnowSurface
             if (!VisibleMask[i])
             {
                 Heights[i] *= Math.Max(0, 1.0 - dt * 5.0);
-                if (Heights[i] < 0.2) Heights[i] = 0;
+                TargetHeights[i] *= Math.Max(0, 1.0 - dt * 5.0);
+                if (Heights[i] < 0.12)
+                {
+                    Heights[i] = 0;
+                    TargetHeights[i] = 0;
+                }
             }
-            else if (Heights[i] > effectiveCap)
+            else
             {
-                Heights[i] = effectiveCap;
+                if (Heights[i] > effectiveCap) Heights[i] = effectiveCap;
+                if (TargetHeights[i] > effectiveCap) TargetHeights[i] = effectiveCap;
             }
         }
 
@@ -147,20 +171,21 @@ public sealed class SnowSurface
                 if (shiftBins < 0)
                 {
                     double edgeH = Math.Max(Heights[0], Heights[Math.Min(1, n - 1)]);
-                    double spilled = AdvectLeft(-shiftBins);
+                    double spilled = AdvectArrayLeft(Heights, -shiftBins);
+                    AdvectArrayLeft(TargetHeights, -shiftBins);
                     _spillAccumLeft += spilled;
                     EmitTrailingEdgeCascade(ref _spillAccumLeft, XMin, edgeH, -1.0, newVx, newVy, rng, shed);
                 }
                 else
                 {
                     double edgeH = Math.Max(Heights[n - 1], Heights[Math.Max(0, n - 2)]);
-                    double spilled = AdvectRight(shiftBins);
+                    double spilled = AdvectArrayRight(Heights, shiftBins);
+                    AdvectArrayRight(TargetHeights, shiftBins);
                     _spillAccumRight += spilled;
                     EmitTrailingEdgeCascade(ref _spillAccumRight, XMax, edgeH, 1.0, newVx, newVy, rng, shed);
                 }
             }
 
-            // Downward drag lifts snow behind into falling particles
             if (newVy < -110)
             {
                 double liftRatio = Math.Min(0.42, (Math.Abs(newVy) - 110) / 850.0);
@@ -171,6 +196,7 @@ public sealed class SnowSurface
                     if (h <= 1.2) continue;
                     double lost = h * liftRatio;
                     Heights[i] = Math.Max(0, h - lost);
+                    TargetHeights[i] = Math.Min(TargetHeights[i], Heights[i]);
                     shed.Add(new ShedSnowParticle(
                         WorldX(i) + (rng.NextDouble() * 6 - 3),
                         oldY + h * (0.45 + rng.NextDouble() * 0.50),
@@ -181,7 +207,6 @@ public sealed class SnowSurface
                 }
             }
 
-            // Rapid shaking scatters wisps upward
             double accel = Math.Sqrt(Ax * Ax + Ay * Ay);
             if (accel > 3200)
             {
@@ -193,6 +218,7 @@ public sealed class SnowSurface
                     if (h <= 1.6) continue;
                     double lost = h * shakeRatio;
                     Heights[i] = Math.Max(0, h - lost);
+                    TargetHeights[i] = Math.Min(TargetHeights[i], Heights[i]);
                     shed.Add(new ShedSnowParticle(
                         WorldX(i),
                         Y + h * 0.8,
@@ -207,9 +233,9 @@ public sealed class SnowSurface
         return shed;
     }
 
-    private double AdvectLeft(double bins)
+    private static double AdvectArrayLeft(double[] arr, double bins)
     {
-        int n = Heights.Length;
+        int n = arr.Length;
         if (n < 2 || bins <= 0) return 0;
 
         double spilled = 0;
@@ -219,32 +245,32 @@ public sealed class SnowSurface
         if (whole > 0)
         {
             int cw = Math.Min(whole, n);
-            for (int i = 0; i < cw; i++) spilled += Heights[i];
+            for (int i = 0; i < cw; i++) spilled += arr[i];
             if (cw < n)
             {
-                for (int i = 0; i < n - cw; i++) Heights[i] = Heights[i + cw];
-                for (int i = n - cw; i < n; i++) Heights[i] = 0;
+                for (int i = 0; i < n - cw; i++) arr[i] = arr[i + cw];
+                for (int i = n - cw; i < n; i++) arr[i] = 0;
             }
             else
             {
-                Array.Clear(Heights, 0, n);
+                Array.Clear(arr, 0, n);
                 return spilled;
             }
         }
 
         if (frac > 0.0001)
         {
-            spilled += Heights[0] * frac;
+            spilled += arr[0] * frac;
             for (int i = 0; i < n - 1; i++)
-                Heights[i] = Heights[i] * (1.0 - frac) + Heights[i + 1] * frac;
-            Heights[n - 1] *= (1.0 - frac);
+                arr[i] = arr[i] * (1.0 - frac) + arr[i + 1] * frac;
+            arr[n - 1] *= (1.0 - frac);
         }
         return spilled;
     }
 
-    private double AdvectRight(double bins)
+    private static double AdvectArrayRight(double[] arr, double bins)
     {
-        int n = Heights.Length;
+        int n = arr.Length;
         if (n < 2 || bins <= 0) return 0;
 
         double spilled = 0;
@@ -254,25 +280,25 @@ public sealed class SnowSurface
         if (whole > 0)
         {
             int cw = Math.Min(whole, n);
-            for (int i = n - cw; i < n; i++) spilled += Heights[i];
+            for (int i = n - cw; i < n; i++) spilled += arr[i];
             if (cw < n)
             {
-                for (int i = n - 1; i >= cw; i--) Heights[i] = Heights[i - cw];
-                for (int i = 0; i < cw; i++) Heights[i] = 0;
+                for (int i = n - 1; i >= cw; i--) arr[i] = arr[i - cw];
+                for (int i = 0; i < cw; i++) arr[i] = 0;
             }
             else
             {
-                Array.Clear(Heights, 0, n);
+                Array.Clear(arr, 0, n);
                 return spilled;
             }
         }
 
         if (frac > 0.0001)
         {
-            spilled += Heights[n - 1] * frac;
+            spilled += arr[n - 1] * frac;
             for (int i = n - 1; i >= 1; i--)
-                Heights[i] = Heights[i] * (1.0 - frac) + Heights[i - 1] * frac;
-            Heights[0] *= (1.0 - frac);
+                arr[i] = arr[i] * (1.0 - frac) + arr[i - 1] * frac;
+            arr[0] *= (1.0 - frac);
         }
         return spilled;
     }
@@ -342,6 +368,19 @@ public sealed class SnowSurface
 
     public double SurfaceTopY(double worldX) => Y + HeightAt(worldX);
 
+    public bool IsPointInVisibleGlass(Point pt, double margin = 0)
+    {
+        for (int i = 0; i < VisibleGlassRects.Count; i++)
+        {
+            var r = VisibleGlassRects[i];
+            if (pt.X >= r.X + margin && pt.X <= r.X + r.Width - margin &&
+                pt.Y >= r.Y + margin && pt.Y <= r.Y + r.Height - margin)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Wide 11-bin organic Gaussian deposit into TargetHeights for buttery-soft snow growth.</summary>
     public bool Deposit(double worldX, double amount, double maxDepth)
     {
         int center = BinIndex(worldX);
@@ -350,24 +389,24 @@ public sealed class SnowSurface
         double effectiveCap = Math.Min(maxDepth, TopClearance);
         if (effectiveCap <= 2.0) return false;
 
-        ReadOnlySpan<double> kernel = stackalloc double[] { 0.14, 0.28, 0.46, 0.28, 0.14 };
-        int half = 2;
+        ReadOnlySpan<double> kernel = stackalloc double[] { 0.04, 0.08, 0.14, 0.21, 0.27, 0.30, 0.27, 0.21, 0.14, 0.08, 0.04 };
+        int half = kernel.Length / 2;
         bool deposited = false;
 
         for (int offset = -half; offset <= half; offset++)
         {
             int idx = center + offset;
-            if (idx < 0 || idx >= Heights.Length || !VisibleMask[idx]) continue;
+            if (idx < 0 || idx >= TargetHeights.Length || !VisibleMask[idx]) continue;
 
             double cap = effectiveCap * _organicBias[idx];
-            int edgeDist = Math.Min(idx, Heights.Length - 1 - idx);
-            double edgeFactor = IsWindow ? Math.Min(1.0, (edgeDist + 1) / 5.0) : 1.0;
+            int edgeDist = Math.Min(idx, TargetHeights.Length - 1 - idx);
+            double edgeFactor = IsWindow ? Math.Min(1.0, (edgeDist + 1) / 6.0) : 1.0;
             double localCap = cap * edgeFactor;
 
-            double next = Math.Min(localCap, Heights[idx] + amount * kernel[offset + half]);
-            if (next > Heights[idx])
+            double next = Math.Min(localCap, TargetHeights[idx] + amount * kernel[offset + half]);
+            if (next > TargetHeights[idx])
             {
-                Heights[idx] = next;
+                TargetHeights[idx] = next;
                 deposited = true;
             }
         }
@@ -392,6 +431,7 @@ public sealed class SnowSurface
             if (removeAmt > 0)
             {
                 Heights[i] = Math.Max(0, Heights[i] - removeAmt);
+                TargetHeights[i] = Math.Min(TargetHeights[i], Heights[i]);
                 scooped += removeAmt;
             }
         }
@@ -411,7 +451,7 @@ public sealed class SnowSurface
         if (worldX + radius < XMin || worldX - radius > XMax) return (0, spray);
 
         double localH = HeightAt(worldX);
-        if (localH <= 1.2) return (0, spray);
+        if (localH <= 1.0) return (0, spray);
         if (cursorY < Y - 10 || cursorY > Y + localH + radius * 0.75) return (0, spray);
 
         double speed = Math.Sqrt(vx * vx + vy * vy);
@@ -429,7 +469,7 @@ public sealed class SnowSurface
         for (int i = startBin; i <= endBin; i++)
         {
             double h = Heights[i];
-            if (h <= 0.8) continue;
+            if (h <= 0.6) continue;
 
             double bx = WorldX(i);
             double normDist = Math.Abs(bx - worldX) / Math.Max(radius, 1.0);
@@ -437,17 +477,20 @@ public sealed class SnowSurface
 
             double desiredFloor = Math.Max(0, (cursorY - Y) - radius * 0.35);
             double available = Math.Max(0, h - desiredFloor);
-            if (available <= 0.3) continue;
+            if (available <= 0.25) continue;
 
             double falloff = Math.Cos(normDist * Math.PI * 0.5);
             double moved = Math.Min(available, available * pushFactor * falloff + 0.55 * falloff);
             Heights[i] -= moved;
+            TargetHeights[i] = Math.Min(TargetHeights[i], Heights[i]);
             sweptMass += moved;
 
             int targetIdx = i + dir * Math.Max(2, (int)(radius / (BinWidth * 1.6)));
             if (targetIdx >= 0 && targetIdx < Heights.Length && VisibleMask[targetIdx])
             {
-                Heights[targetIdx] = Math.Min(effectiveCap, Heights[targetIdx] + moved * 0.62);
+                double added = Math.Min(effectiveCap, Heights[targetIdx] + moved * 0.62);
+                Heights[targetIdx] = added;
+                TargetHeights[targetIdx] = Math.Max(TargetHeights[targetIdx], added);
             }
 
             if (moved > 0.75 && spray.Count < 8 && rng.NextDouble() < 0.45)
@@ -463,46 +506,69 @@ public sealed class SnowSurface
 
     public void Relax(double dt)
     {
-        if (Heights.Length < 3) return;
-        const double maxSlope = 2.4;
-        double rate = Math.Min(0.32, dt * 8.5);
+        int n = Heights.Length;
+        if (n < 3) return;
 
-        for (int i = 0; i < Heights.Length - 1; i++)
+        // 1. Soft organic swell toward TargetHeights
+        double swellAlpha = Math.Min(1.0, dt * 3.4);
+        for (int i = 0; i < n; i++)
         {
-            double diff = Heights[i] - Heights[i + 1];
+            if (TargetHeights[i] > Heights[i])
+                Heights[i] += (TargetHeights[i] - Heights[i]) * swellAlpha;
+            else
+                TargetHeights[i] = Heights[i];
+        }
+
+        // 2. Smooth angle-of-repose relaxation
+        const double maxSlope = 1.9;
+        double rate = Math.Min(0.35, dt * 9.0);
+        for (int i = 0; i < n - 1; i++)
+        {
+            double diff = TargetHeights[i] - TargetHeights[i + 1];
             if (Math.Abs(diff) > maxSlope)
             {
                 double excess = (Math.Abs(diff) - maxSlope) * rate * 0.5;
                 if (diff > 0)
                 {
-                    Heights[i] -= excess;
-                    if (VisibleMask[i + 1]) Heights[i + 1] += excess * 0.96;
+                    TargetHeights[i] -= excess;
+                    Heights[i] = Math.Max(0, Heights[i] - excess * 0.6);
+                    if (VisibleMask[i + 1]) TargetHeights[i + 1] += excess * 0.96;
                 }
                 else
                 {
-                    Heights[i + 1] -= excess;
-                    if (VisibleMask[i]) Heights[i] += excess * 0.96;
+                    TargetHeights[i + 1] -= excess;
+                    Heights[i + 1] = Math.Max(0, Heights[i + 1] - excess * 0.6);
+                    if (VisibleMask[i]) TargetHeights[i] += excess * 0.96;
                 }
             }
         }
 
-        if (Heights.Length >= 5)
+        // 3. Silky pillow diffusion
+        if (n >= 5)
         {
-            double smoothAlpha = Math.Min(0.12, dt * 2.2);
-            double prev = Heights[0];
-            for (int i = 1; i < Heights.Length - 1; i++)
+            double smoothAlpha = Math.Min(0.22, dt * 4.5);
+            double prevH = Heights[0];
+            double prevT = TargetHeights[0];
+            for (int i = 1; i < n - 1; i++)
             {
-                double curr = Heights[i];
-                double avg = (prev + curr * 2.0 + Heights[i + 1]) * 0.25;
-                Heights[i] = curr + (avg - curr) * smoothAlpha;
-                prev = curr;
+                double currH = Heights[i];
+                double avgH = (prevH + currH * 2.0 + Heights[i + 1]) * 0.25;
+                Heights[i] = currH + (avgH - currH) * smoothAlpha;
+                prevH = currH;
+
+                double currT = TargetHeights[i];
+                double avgT = (prevT + currT * 2.0 + TargetHeights[i + 1]) * 0.25;
+                TargetHeights[i] = currT + (avgT - currT) * smoothAlpha;
+                prevT = currT;
             }
         }
 
         if (IsWindow && Math.Abs(SnowSlipVel) < 12)
         {
-            Heights[0] *= 0.92;
-            Heights[Heights.Length - 1] *= 0.92;
+            Heights[0] *= 0.90;
+            Heights[n - 1] *= 0.90;
+            TargetHeights[0] *= 0.90;
+            TargetHeights[n - 1] *= 0.90;
         }
     }
 
@@ -512,17 +578,25 @@ public sealed class SnowSurface
         for (int i = 0; i < Heights.Length; i++)
         {
             if (Heights[i] > 0) Heights[i] = Math.Max(0, Heights[i] - delta);
+            if (TargetHeights[i] > 0) TargetHeights[i] = Math.Max(0, TargetHeights[i] - delta);
         }
     }
 
-    public void Clear() => Array.Clear(Heights, 0, Heights.Length);
+    public void ClearWater() => Wetness = 0;
+
+    public void Clear()
+    {
+        Array.Clear(Heights, 0, Heights.Length);
+        Array.Clear(TargetHeights, 0, TargetHeights.Length);
+        ClearWater();
+    }
 
     public bool HasVisibleSnow
     {
         get
         {
             for (int i = 0; i < Heights.Length; i++)
-                if (Heights[i] > 0.6) return true;
+                if (Heights[i] > 0.15) return true;
             return false;
         }
     }

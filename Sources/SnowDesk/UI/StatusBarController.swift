@@ -13,6 +13,8 @@ final class StatusBarController: NSObject {
     init(
         preferences: SnowPreferences,
         onSummonSnowball: @escaping () -> Void,
+        onPlaceSnowplow: @escaping () -> Void,
+        onTriggerLightning: @escaping () -> Void,
         onMeltSnow: @escaping () -> Void,
         onClearSnow: @escaping () -> Void,
         onQuit: @escaping () -> Void
@@ -26,6 +28,11 @@ final class StatusBarController: NSObject {
         let contentView = ControlPopoverView(
             preferences: preferences,
             onSummonSnowball: onSummonSnowball,
+            onPlaceSnowplow: { [weak self] in
+                self?.closePopover()
+                onPlaceSnowplow()
+            },
+            onTriggerLightning: onTriggerLightning,
             onMeltSnow: onMeltSnow,
             onClearSnow: onClearSnow,
             onQuit: onQuit
@@ -42,8 +49,8 @@ final class StatusBarController: NSObject {
         }
 
         preferences.$isPaused
-            .combineLatest(preferences.$isPlayMode)
-            .sink { [weak self] _, _ in
+            .combineLatest(preferences.$isPlayMode, preferences.$weatherMode)
+            .sink { [weak self] _, _, _ in
                 self?.updateStatusIcon()
             }
             .store(in: &cancellables)
@@ -53,7 +60,9 @@ final class StatusBarController: NSObject {
         guard let button = statusItem.button else { return }
         let symbolName: String
         if preferences.isPaused {
-            symbolName = "snowflake.slash"
+            symbolName = preferences.weatherMode == .rain ? "cloud.rain" : "snowflake.slash"
+        } else if preferences.weatherMode == .rain {
+            symbolName = "cloud.rain.fill"
         } else if preferences.isPlayMode {
             symbolName = "sparkles"
         } else {
@@ -66,11 +75,11 @@ final class StatusBarController: NSObject {
             image.isTemplate = true
             button.image = image
         } else {
-            button.title = "❄"
+            button.title = preferences.weatherMode == .rain ? "🌧" : "❄"
         }
-        button.toolTip = preferences.isPlayMode
-            ? "SnowDesk (눈놀이 모드 활성)"
-            : "SnowDesk — 데스크톱 눈놀이"
+        button.toolTip = preferences.weatherMode == .rain
+            ? "SnowDesk — 비 내리는 데스크톱"
+            : (preferences.isPlayMode ? "SnowDesk (눈놀이 모드 활성)" : "SnowDesk — 데스크톱 눈놀이")
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

@@ -11,6 +11,7 @@ final class GlobalHotkeyManager {
         case togglePlayMode = 1
         case togglePause = 2
         case meltSnow = 3
+        case placeSnowplow = 4
     }
 
     private var eventHandlerRef: EventHandlerRef?
@@ -78,7 +79,8 @@ final class GlobalHotkeyManager {
         let bindings: [(Action, UInt32)] = [
             (.togglePlayMode, UInt32(kVK_ANSI_S)), // ⌘⇧S
             (.togglePause, UInt32(kVK_ANSI_P)),    // ⌘⇧P
-            (.meltSnow, UInt32(kVK_ANSI_C))        // ⌘⇧C
+            (.meltSnow, UInt32(kVK_ANSI_C)),       // ⌘⇧C
+            (.placeSnowplow, UInt32(kVK_ANSI_T))   // ⌘⇧T
         ]
 
         for (action, keyCode) in bindings {

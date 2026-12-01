@@ -11,29 +11,49 @@ namespace SnowDesk.UI;
 
 /// <summary>
 /// Clean, modern Windows 11-inspired floating control panel anchored above the System Tray.
+/// Supports both Snow mode (snowplows, snowballs, snowmen) and Rain mode (glass droplets, reflections, lightning toggle, wipe).
 /// </summary>
 public sealed class ControlPanelWindow : Window
 {
     private readonly SnowPreferences _preferences;
+    private readonly Border _headerBadge;
+    private readonly TextBlock _headerIcon;
     private readonly TextBlock _statusLabel;
     private readonly Button _pauseBtn;
+
+    private readonly RadioButton _snowModeRadio;
+    private readonly RadioButton _rainModeRadio;
+
     private readonly ToggleButton _playModeToggle;
+    private readonly ToggleButton _lightningToggle;
     private readonly RadioButton _overWindowsRadio;
     private readonly RadioButton _behindWindowsRadio;
+
+    private readonly TextBlock _intensityLabel;
     private readonly RadioButton[] _intensityRadios = new RadioButton[4];
     private readonly Slider _windSlider;
     private readonly TextBlock _windValueLabel;
+
+    private readonly StackPanel _snowDepthSection;
     private readonly RadioButton[] _depthRadios = new RadioButton[3];
+
+    private readonly StackPanel _snowActionsPanel;
+    private readonly Grid _rainActionsPanel;
+    private readonly Button _triggerLightningBtn;
+
     private readonly CheckBox _soundCheck;
     private readonly Slider _volumeSlider;
     private readonly CheckBox _autoPauseFsCheck;
     private readonly CheckBox _lowPowerCheck;
+    private readonly TextBlock _tipsText;
 
     private bool _isSyncing;
 
     public ControlPanelWindow(
         SnowPreferences preferences,
         Action onSummonSnowball,
+        Action onPlaceSnowplow,
+        Action onTriggerLightning,
         Action onMeltSnow,
         Action onClearSnow,
         Action onQuit)
@@ -47,7 +67,7 @@ public sealed class ControlPanelWindow : Window
         ShowInTaskbar = false;
         Topmost = true;
         SizeToContent = SizeToContent.Height;
-        Width = 330;
+        Width = 336;
         FontFamily = new FontFamily("Segoe UI, Malgun Gothic");
 
         Deactivated += (_, _) => Hide();
@@ -83,27 +103,25 @@ public sealed class ControlPanelWindow : Window
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var badge = new Border
+        _headerIcon = new TextBlock
+        {
+            Text = "❄",
+            FontSize = 17,
+            Foreground = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _headerBadge = new Border
         {
             Width = 32,
             Height = 32,
             CornerRadius = new CornerRadius(8),
             Margin = new Thickness(0, 0, 10, 0),
-            Background = new LinearGradientBrush(
-                Color.FromRgb(64, 143, 235),
-                Color.FromRgb(115, 199, 250),
-                45),
-            Child = new TextBlock
-            {
-                Text = "❄",
-                FontSize = 17,
-                Foreground = Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
+            Background = new LinearGradientBrush(Color.FromRgb(64, 143, 235), Color.FromRgb(115, 199, 250), 45),
+            Child = _headerIcon
         };
-        Grid.SetColumn(badge, 0);
-        header.Children.Add(badge);
+        Grid.SetColumn(_headerBadge, 0);
+        header.Children.Add(_headerBadge);
 
         var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         titleStack.Children.Add(new TextBlock
@@ -129,9 +147,17 @@ public sealed class ControlPanelWindow : Window
         header.Children.Add(_pauseBtn);
         stack.Children.Add(header);
 
+        // 1.5 Weather Mode Switcher (Snow / Rain)
+        var weatherGrid = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 8) };
+        _snowModeRadio = MakeChipRadio("❄️ 눈", "WeatherGroup", () => _preferences.WeatherMode = WeatherMode.Snow);
+        _rainModeRadio = MakeChipRadio("🌧️ 비", "WeatherGroup", () => _preferences.WeatherMode = WeatherMode.Rain);
+        weatherGrid.Children.Add(_snowModeRadio);
+        weatherGrid.Children.Add(_rainModeRadio);
+        stack.Children.Add(weatherGrid);
+
         stack.Children.Add(MakeDivider(dividerBrush));
 
-        // 2. Quick Modes (Play Mode + Layer Mode)
+        // 2. Quick Modes (Play Mode / Lightning Toggle + Layer Mode)
         var modeGrid = new Grid { Margin = new Thickness(0, 8, 0, 8) };
         modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
@@ -157,6 +183,26 @@ public sealed class ControlPanelWindow : Window
         Grid.SetColumn(_playModeToggle, 0);
         modeGrid.Children.Add(_playModeToggle);
 
+        _lightningToggle = new ToggleButton
+        {
+            Content = "⚡ 번개 켜짐",
+            Height = 30,
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            Foreground = textPrimary,
+            Background = new SolidColorBrush(Color.FromArgb(165, 92, 102, 224)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(110, 165, 175, 255)),
+            BorderThickness = new Thickness(1),
+            Cursor = System.Windows.Input.Cursors.Hand,
+            ToolTip = "비 모드에서 자동 천둥·번개 효과를 켜거나 끕니다"
+        };
+        _lightningToggle.Click += (_, _) =>
+        {
+            if (!_isSyncing) _preferences.LightningEnabled = _lightningToggle.IsChecked == true;
+        };
+        Grid.SetColumn(_lightningToggle, 0);
+        modeGrid.Children.Add(_lightningToggle);
+
         var layerPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         _overWindowsRadio = MakeChipRadio("창 위", "LayerGroup", () => _preferences.BehindWindows = false);
         _behindWindowsRadio = MakeChipRadio("배경만", "LayerGroup", () => _preferences.BehindWindows = true);
@@ -168,14 +214,15 @@ public sealed class ControlPanelWindow : Window
 
         stack.Children.Add(MakeDivider(dividerBrush));
 
-        // 3. Weather controls
-        stack.Children.Add(MakeSectionLabel("강설량", textPrimary));
+        // 3. Weather Sliders
+        _intensityLabel = MakeSectionLabel("강설량", textPrimary);
+        stack.Children.Add(_intensityLabel);
         var intPanel = new UniformGrid { Columns = 4, Margin = new Thickness(0, 4, 0, 10) };
         SnowIntensity[] intensities = { SnowIntensity.Light, SnowIntensity.Medium, SnowIntensity.Heavy, SnowIntensity.Blizzard };
         for (int i = 0; i < intensities.Length; i++)
         {
             var level = intensities[i];
-            var rb = MakeChipRadio(level.Label(), "IntensityGroup", () => _preferences.Intensity = level);
+            var rb = MakeChipRadio(level.Label(WeatherMode.Snow), "IntensityGroup", () => _preferences.Intensity = level);
             _intensityRadios[i] = rb;
             intPanel.Children.Add(rb);
         }
@@ -201,7 +248,8 @@ public sealed class ControlPanelWindow : Window
         };
         stack.Children.Add(_windSlider);
 
-        stack.Children.Add(MakeSectionLabel("최대 적설 높이", textPrimary));
+        _snowDepthSection = new StackPanel();
+        _snowDepthSection.Children.Add(MakeSectionLabel("최대 적설 높이", textPrimary));
         var depthPanel = new UniformGrid { Columns = 3, Margin = new Thickness(0, 4, 0, 8) };
         SnowDepthPreset[] depths = { SnowDepthPreset.Shallow, SnowDepthPreset.Normal, SnowDepthPreset.Deep };
         for (int i = 0; i < depths.Length; i++)
@@ -211,22 +259,52 @@ public sealed class ControlPanelWindow : Window
             _depthRadios[i] = rb;
             depthPanel.Children.Add(rb);
         }
-        stack.Children.Add(depthPanel);
+        _snowDepthSection.Children.Add(depthPanel);
+        stack.Children.Add(_snowDepthSection);
 
         stack.Children.Add(MakeDivider(dividerBrush));
 
-        // 4. Quick Action buttons
-        var actionGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 8, 0, 8) };
-        var summonBtn = MakeActionButton("⚪ 눈덩이", 0, 28, onSummonSnowball);
-        summonBtn.Margin = new Thickness(0, 0, 4, 0);
+        // 4. Quick Action buttons (Snow vs Rain)
+        _snowActionsPanel = new StackPanel { Margin = new Thickness(0, 8, 0, 8) };
+        var snowRow1 = new UniformGrid { Columns = 2, Margin = new Thickness(0, 0, 0, 6) };
+        var plowBtn = MakeActionButton("🚜 제설차 놓기", 0, 29, () => { Hide(); onPlaceSnowplow(); });
+        plowBtn.Background = new SolidColorBrush(Color.FromArgb(200, 224, 118, 36));
+        plowBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(140, 255, 192, 112));
+        plowBtn.Margin = new Thickness(0, 0, 4, 0);
+        plowBtn.ToolTip = "제설차를 원하는 창·작업표시줄·바닥 위에 내려놓아 눈을 치웁니다 (Ctrl+Shift+T)";
+
+        var summonBtn = MakeActionButton("⚪ 눈덩이", 0, 29, onSummonSnowball);
+        summonBtn.Margin = new Thickness(4, 0, 0, 0);
+        snowRow1.Children.Add(plowBtn);
+        snowRow1.Children.Add(summonBtn);
+        _snowActionsPanel.Children.Add(snowRow1);
+
+        var snowRow2 = new UniformGrid { Columns = 2 };
         var meltBtn = MakeActionButton("☀ 녹이기", 0, 28, onMeltSnow);
-        meltBtn.Margin = new Thickness(2, 0, 2, 0);
-        var clearBtn = MakeActionButton("🗑 치우기", 0, 28, onClearSnow);
+        meltBtn.Margin = new Thickness(0, 0, 4, 0);
+        var clearBtn = MakeActionButton("🗑 모두 치우기", 0, 28, onClearSnow);
         clearBtn.Margin = new Thickness(4, 0, 0, 0);
-        actionGrid.Children.Add(summonBtn);
-        actionGrid.Children.Add(meltBtn);
-        actionGrid.Children.Add(clearBtn);
-        stack.Children.Add(actionGrid);
+        snowRow2.Children.Add(meltBtn);
+        snowRow2.Children.Add(clearBtn);
+        _snowActionsPanel.Children.Add(snowRow2);
+        stack.Children.Add(_snowActionsPanel);
+
+        _rainActionsPanel = new Grid { Margin = new Thickness(0, 8, 0, 8) };
+        _rainActionsPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _rainActionsPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        _rainActionsPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        _triggerLightningBtn = MakeActionButton("⚡ 번개 치기", 0, 30, onTriggerLightning);
+        _triggerLightningBtn.Background = new SolidColorBrush(Color.FromArgb(200, 88, 98, 220));
+        _triggerLightningBtn.BorderBrush = new SolidColorBrush(Color.FromArgb(140, 165, 175, 255));
+        Grid.SetColumn(_triggerLightningBtn, 0);
+        _rainActionsPanel.Children.Add(_triggerLightningBtn);
+
+        var wipeBtn = MakeActionButton("💧 물기 닦기", 0, 30, onClearSnow);
+        wipeBtn.ToolTip = "창 위의 물방울과 습기 반사를 깨끗이 닦아냅니다 (Ctrl+Shift+C)";
+        Grid.SetColumn(wipeBtn, 2);
+        _rainActionsPanel.Children.Add(wipeBtn);
+        stack.Children.Add(_rainActionsPanel);
 
         stack.Children.Add(MakeDivider(dividerBrush));
 
@@ -288,16 +366,15 @@ public sealed class ControlPanelWindow : Window
         stack.Children.Add(MakeDivider(dividerBrush));
 
         // 6. Tips & Quit
-        var tips = new TextBlock
+        _tipsText = new TextBlock
         {
-            Text = "조작 팁\n• 커서로 쌓인 눈을 쓸면 눈이 밀리고 눈덩이가 굴러요\n• 눈덩이를 잡아 다른 눈덩이 위에 올리면 눈사람 완성!\n• Alt+드래그로 바로 뭉치기 · 눈사람 우클릭 꾸미기\n• 단축키: Ctrl+Shift+S 눈놀이 · P 일시정지 · C 녹이기",
             FontSize = 10.5,
             Foreground = textSecondary,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 8, 0, 8),
             LineHeight = 16
         };
-        stack.Children.Add(tips);
+        stack.Children.Add(_tipsText);
 
         var quitBtn = new Button
         {
@@ -328,10 +405,7 @@ public sealed class ControlPanelWindow : Window
         Left = Math.Max(workArea.Left + 8, workArea.Right - Width - 8);
         Top = Math.Max(workArea.Top + 8, workArea.Bottom - ActualHeight - 8);
         if (ActualHeight <= 1)
-        {
-            // Initial estimate before first layout pass
-            Top = Math.Max(workArea.Top + 8, workArea.Bottom - 540);
-        }
+            Top = Math.Max(workArea.Top + 8, workArea.Bottom - 560);
         Show();
         Activate();
         UpdateLayout();
@@ -348,26 +422,67 @@ public sealed class ControlPanelWindow : Window
         _isSyncing = true;
         try
         {
+            bool isRain = _preferences.WeatherMode == WeatherMode.Rain;
+
+            _headerIcon.Text = isRain ? "🌧" : "❄";
+            _headerBadge.Background = isRain
+                ? new LinearGradientBrush(Color.FromRgb(61, 87, 148), Color.FromRgb(92, 143, 204), 45)
+                : new LinearGradientBrush(Color.FromRgb(64, 143, 235), Color.FromRgb(115, 199, 250), 45);
+
             _statusLabel.Text = GetStatusText();
             _pauseBtn.Content = _preferences.IsPaused ? "▶" : "⏸";
+
+            _snowModeRadio.IsChecked = !isRain;
+            _rainModeRadio.IsChecked = isRain;
+
+            _playModeToggle.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
+            _lightningToggle.Visibility = isRain ? Visibility.Visible : Visibility.Collapsed;
+
             _playModeToggle.IsChecked = _preferences.IsPlayMode;
             _playModeToggle.Background = _preferences.IsPlayMode
                 ? new SolidColorBrush(Color.FromArgb(190, 56, 138, 232))
                 : new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
 
+            _lightningToggle.IsChecked = _preferences.LightningEnabled;
+            _lightningToggle.Content = _preferences.LightningEnabled ? "⚡ 번개 켜짐" : "⚡ 번개 꺼짐";
+            _lightningToggle.Background = _preferences.LightningEnabled
+                ? new SolidColorBrush(Color.FromArgb(180, 92, 102, 224))
+                : new SolidColorBrush(Color.FromArgb(45, 255, 255, 255));
+
+            _triggerLightningBtn.IsEnabled = _preferences.LightningEnabled;
+            _triggerLightningBtn.Opacity = _preferences.LightningEnabled ? 1.0 : 0.45;
+            _triggerLightningBtn.ToolTip = _preferences.LightningEnabled
+                ? "지금 바로 하늘에 번개와 천둥 소리를 울립니다"
+                : "번개가 꺼져 있습니다 (위에서 '번개 켜짐'으로 전환하세요)";
+
             _overWindowsRadio.IsChecked = !_preferences.BehindWindows;
             _behindWindowsRadio.IsChecked = _preferences.BehindWindows;
 
+            _intensityLabel.Text = isRain ? "강수량" : "강설량";
+            SnowIntensity[] intensities = { SnowIntensity.Light, SnowIntensity.Medium, SnowIntensity.Heavy, SnowIntensity.Blizzard };
+            for (int i = 0; i < intensities.Length; i++)
+                _intensityRadios[i].Content = intensities[i].Label(_preferences.WeatherMode);
             _intensityRadios[(int)_preferences.Intensity].IsChecked = true;
+
             _windSlider.Value = _preferences.WindStrength;
             _windValueLabel.Text = FormatWind(_preferences.WindStrength);
+
+            _snowDepthSection.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
             _depthRadios[(int)_preferences.MaxSnowDepth].IsChecked = true;
 
+            _snowActionsPanel.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
+            _rainActionsPanel.Visibility = isRain ? Visibility.Visible : Visibility.Collapsed;
+
+            _soundCheck.Content = isRain ? "빗소리·효과음" : "효과음";
             _soundCheck.IsChecked = _preferences.SoundEnabled;
             _volumeSlider.Value = _preferences.SoundVolume;
             _volumeSlider.IsEnabled = _preferences.SoundEnabled;
             _autoPauseFsCheck.IsChecked = _preferences.AutoPauseFullScreen;
             _lowPowerCheck.IsChecked = _preferences.LowPowerThrottling;
+
+            _tipsText.Text = isRain
+                ? "조작 팁\n• 창에 빗방울과 유리 광택 반사가 맺히고 줄줄 흘러내려요\n• 창 위 물방울을 커서로 쓱 닦아내거나 빗속을 휘저을 수 있어요\n• '물기 닦기'(Ctrl+Shift+C)로 화면 전체 물기를 한 번에 닦습니다"
+                : "조작 팁\n• 커서로 쌓인 눈을 쓸면 눈이 밀리고 눈덩이가 굴러요\n• 제설차 놓기(Ctrl+Shift+T) 후 클릭해 배치 · 우클릭 방향 전환\n• 눈덩이 쌓아 눈사람 완성 · Alt+드래그 뭉치기 · 우클릭 꾸미기";
         }
         finally
         {
@@ -379,9 +494,12 @@ public sealed class ControlPanelWindow : Window
     {
         if (_preferences.IsPaused) return "일시정지됨";
         if (_preferences.IsAutoPausedByFullScreen) return "전체화면 앱 감지 — 자동 절전";
+        if (_preferences.WeatherMode == WeatherMode.Rain)
+            return $"비 내리는 중 · {_preferences.Intensity.Label(WeatherMode.Rain)}";
+        if (_preferences.IsPlacingSnowplow) return "제설차 놓을 위치를 클릭하세요";
         if (_preferences.IsPlayMode) return "눈놀이 모드 활성 중";
         if (_preferences.IsMelting) return "눈이 서서히 녹는 중...";
-        return $"눈덩이 {_preferences.ActiveSnowballCount} · 눈사람 {_preferences.ActiveSnowmanCount}";
+        return $"눈덩이 {_preferences.ActiveSnowballCount} · 눈사람 {_preferences.ActiveSnowmanCount} · 제설차 {_preferences.ActiveSnowplowCount}";
     }
 
     private static string FormatWind(double w)

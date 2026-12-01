@@ -18,6 +18,7 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("QuartzCore"),
+                .linkedFramework("Metal"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Carbon")
             ]

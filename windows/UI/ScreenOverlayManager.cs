@@ -54,6 +54,7 @@ public sealed class ScreenOverlayManager : IDisposable
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         CompositionTarget.Rendering += OnRendering;
         _lastTickSec = _clock.Elapsed.TotalSeconds;
+        SyncRainAmbience();
     }
 
     public void SummonSnowballOnActiveScreen()
@@ -64,17 +65,59 @@ public sealed class ScreenOverlayManager : IDisposable
         active.Window.World.SummonSnowball();
     }
 
-    public void TriggerMelt() => _preferences.IsMelting = true;
+    public void StartSnowplowPlacement()
+    {
+        _preferences.IsPaused = false;
+        _preferences.WeatherMode = WeatherMode.Snow;
+        _preferences.IsPlacingSnowplow = true;
+    }
+
+    public void TriggerLightningOnActiveScreen()
+    {
+        if (_rigs.Count == 0 || !_preferences.LightningEnabled) return;
+        _preferences.IsPaused = false;
+        NativeMethods.GetCursorPos(out var cur);
+        var active = _rigs.FirstOrDefault(r => r.Window.TargetScreen.Bounds.Contains(cur.X, cur.Y)) ?? _rigs[0];
+        active.Window.World.TriggerLightning();
+    }
+
+    public void TriggerMelt()
+    {
+        if (_preferences.WeatherMode == WeatherMode.Rain)
+            ClearAllSnow();
+        else
+            _preferences.IsMelting = true;
+    }
 
     public void ClearAllSnow()
     {
         _preferences.IsMelting = false;
-        foreach (var rig in _rigs)
+        _preferences.IsPlacingSnowplow = false;
+        if (_preferences.WeatherMode == WeatherMode.Rain)
         {
-            rig.Window.World.ClearAllSnow();
-            rig.Window.Canvas.InvalidateVisual();
+            foreach (var rig in _rigs)
+            {
+                rig.Window.World.TriggerWipeMoisture();
+                rig.Window.Canvas.InvalidateVisual();
+            }
+        }
+        else
+        {
+            foreach (var rig in _rigs)
+            {
+                rig.Window.World.ClearAllSnow();
+                rig.Window.Canvas.InvalidateVisual();
+            }
         }
         SyncStats();
+    }
+
+    private void SyncRainAmbience()
+    {
+        _soundEngine.UpdateRainAmbience(
+            _preferences.WeatherMode == WeatherMode.Rain,
+            _preferences.Intensity
+        );
     }
 
     private void RebuildRigs()
@@ -110,10 +153,22 @@ public sealed class ScreenOverlayManager : IDisposable
                 rig.Window.SetLayerMode(_preferences.BehindWindows);
             PollWindows(1.0 / 60.0);
         }
-        else if (e.PropertyName == nameof(SnowPreferences.IsPlayMode))
+        else if (e.PropertyName == nameof(SnowPreferences.IsPlayMode) ||
+                 e.PropertyName == nameof(SnowPreferences.IsPlacingSnowplow))
         {
             foreach (var rig in _rigs)
                 rig.Window.Canvas.InvalidateVisual();
+        }
+        else if (e.PropertyName == nameof(SnowPreferences.WeatherMode) ||
+                 e.PropertyName == nameof(SnowPreferences.Intensity) ||
+                 e.PropertyName == nameof(SnowPreferences.SoundEnabled) ||
+                 e.PropertyName == nameof(SnowPreferences.SoundVolume) ||
+                 e.PropertyName == nameof(SnowPreferences.IsPaused) ||
+                 e.PropertyName == nameof(SnowPreferences.IsAutoPausedByFullScreen))
+        {
+            if (_preferences.WeatherMode == WeatherMode.Rain)
+                _preferences.IsPlacingSnowplow = false;
+            SyncRainAmbience();
         }
     }
 
@@ -166,6 +221,11 @@ public sealed class ScreenOverlayManager : IDisposable
         bool gotCursor = NativeMethods.GetCursorPos(out var physCursor);
         bool altPressed = NativeMethods.IsKeyDown(NativeMethods.VK_MENU);
 
+        if (_preferences.IsPlacingSnowplow && NativeMethods.IsKeyDown(NativeMethods.VK_ESCAPE))
+        {
+            _preferences.IsPlacingSnowplow = false;
+        }
+
         foreach (var rig in _rigs)
         {
             if (rig.IsHiddenForFullScreen)
@@ -199,7 +259,7 @@ public sealed class ScreenOverlayManager : IDisposable
                 bool inTaskbarStrip = rig.BottomTaskbarHeight > 0 && lp.Y < rig.BottomTaskbarHeight;
                 if (!inTaskbarStrip)
                 {
-                    if (_preferences.IsPlayMode)
+                    if (_preferences.IsPlacingSnowplow || _preferences.IsPlayMode)
                         shouldCapture = true;
                     else if (rig.Window.World.HoveredTarget.HasValue)
                         shouldCapture = true;
@@ -264,14 +324,16 @@ public sealed class ScreenOverlayManager : IDisposable
 
     private void SyncStats()
     {
-        int balls = 0, men = 0;
+        int balls = 0, men = 0, plows = 0;
         foreach (var rig in _rigs)
         {
             balls += rig.Window.World.Snowballs.Count;
             men += rig.Window.World.Snowmen.Count;
+            plows += rig.Window.World.Snowplows.Count;
         }
         _preferences.ActiveSnowballCount = balls;
         _preferences.ActiveSnowmanCount = men;
+        _preferences.ActiveSnowplowCount = plows;
     }
 
     public void Dispose()

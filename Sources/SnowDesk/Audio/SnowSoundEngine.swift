@@ -8,6 +8,8 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
     private let preferences: SnowPreferences
     private let engine = AVAudioEngine()
     private var players: [AVAudioPlayerNode] = []
+    private let rainAmbiencePlayer = AVAudioPlayerNode()
+    private var isRainAmbiencePlaying = false
     private var nextPlayerIndex = 0
     private var isEngineReady = false
 
@@ -19,6 +21,9 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
     private var poofBuffer: AVAudioPCMBuffer?
     private var chimeBuffer: AVAudioPCMBuffer?
     private var popBuffer: AVAudioPCMBuffer?
+    private var splashBuffer: AVAudioPCMBuffer?
+    private var thunderBuffer: AVAudioPCMBuffer?
+    private var rainAmbienceBuffer: AVAudioPCMBuffer?
 
     init(preferences: SnowPreferences) {
         self.preferences = preferences
@@ -31,7 +36,7 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
         }
         self.format = fmt
 
-        // Small pool of player nodes so simultaneous snow sounds blend smoothly
+        // Small pool of player nodes so simultaneous sounds blend smoothly
         for _ in 0..<6 {
             let player = AVAudioPlayerNode()
             engine.attach(player)
@@ -39,12 +44,19 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
             players.append(player)
         }
 
+        // Dedicated looping ambience node for soothing rain sound
+        engine.attach(rainAmbiencePlayer)
+        engine.connect(rainAmbiencePlayer, to: engine.mainMixerNode, format: fmt)
+
         // Pre-synthesize lightweight PCM buffers
         crunchBuffers = (0..<3).map { seed in makeCrunchBuffer(seed: seed) }.compactMap { $0 }
         whooshBuffer = makeWhooshBuffer()
         poofBuffer = makePoofBuffer()
         chimeBuffer = makeChimeBuffer()
         popBuffer = makePopBuffer()
+        splashBuffer = makeSplashBuffer()
+        thunderBuffer = makeThunderBuffer()
+        rainAmbienceBuffer = makeRainAmbienceBuffer()
 
         do {
             engine.prepare()
@@ -104,6 +116,40 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
 
     func playPop() {
         play(buffer: popBuffer, gain: 0.48)
+    }
+
+    func playWaterSplash(intensity: Float) {
+        play(buffer: splashBuffer, gain: 0.25 + intensity * 0.40)
+    }
+
+    func playThunder() {
+        play(buffer: thunderBuffer, gain: 0.78)
+    }
+
+    /// Updates continuous soothing rain ambience volume & playback state smoothly.
+    func updateRainAmbience(active: Bool, intensity: SnowIntensity) {
+        let shouldPlay = active && preferences.soundEnabled && preferences.soundVolume > 0.01 && !preferences.isPaused && !preferences.isAutoPausedByFullScreen
+        if shouldPlay {
+            guard ensureRunning(), let buf = rainAmbienceBuffer else { return }
+            let intensityGain: Float
+            switch intensity {
+            case .light: intensityGain = 0.22
+            case .medium: intensityGain = 0.36
+            case .heavy: intensityGain = 0.54
+            case .blizzard: intensityGain = 0.72
+            }
+            let targetVol = max(0, min(1, Float(preferences.soundVolume) * intensityGain))
+            rainAmbiencePlayer.volume = targetVol
+            if !isRainAmbiencePlaying {
+                rainAmbiencePlayer.stop()
+                rainAmbiencePlayer.scheduleBuffer(buf, at: nil, options: .loops, completionHandler: nil)
+                rainAmbiencePlayer.play()
+                isRainAmbiencePlaying = true
+            }
+        } else if isRainAmbiencePlaying {
+            rainAmbiencePlayer.stop()
+            isRainAmbiencePlaying = false
+        }
     }
 
     // MARK: - Procedural Waveform Synthesis
@@ -246,6 +292,116 @@ final class SnowSoundEngine: SnowWorldAudioDelegate {
             let freq: Float = 520.0 + t * 340.0
             phase += 2.0 * .pi * freq / Float(sampleRate)
             ch[i] = sin(phase) * env * 0.38
+        }
+        return buf
+    }
+
+    /// Soft liquid water splash / plip when swishing cursor through rain puddles
+    private func makeSplashBuffer() -> AVAudioPCMBuffer? {
+        let duration = 0.14
+        let count = Int(sampleRate * duration)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+            return nil
+        }
+        buf.frameLength = AVAudioFrameCount(count)
+        guard let ch = buf.floatChannelData?[0] else { return nil }
+
+        var lp1: Float = 0
+        var lp2: Float = 0
+        var phase: Float = 0
+        var state: UInt32 = 71423
+
+        for i in 0..<count {
+            let t = Float(i) / Float(count)
+            let env = min(1.0, t * 26.0) * exp(-t * 12.5)
+            // Soft rising droplet bubble plip
+            let freq: Float = 620.0 + t * 880.0
+            phase += 2.0 * .pi * freq / Float(sampleRate)
+            let plip = sin(phase) * exp(-t * 22.0) * 0.24
+
+            // Gentle crisp water spray
+            state = state &* 1664525 &+ 1013904223
+            let white = (Float(state & 0xFFFF) / 32768.0) - 1.0
+            lp1 += (white - lp1) * 0.48
+            lp2 += (lp1 - lp2) * 0.16
+            let spray = (lp1 - lp2) * env * 0.52
+
+            ch[i] = max(-0.85, min(0.85, plip + spray))
+        }
+        return buf
+    }
+
+    /// Deep rolling distant thunder rumble (2.4s)
+    private func makeThunderBuffer() -> AVAudioPCMBuffer? {
+        let duration = 2.4
+        let count = Int(sampleRate * duration)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+            return nil
+        }
+        buf.frameLength = AVAudioFrameCount(count)
+        guard let ch = buf.floatChannelData?[0] else { return nil }
+
+        var lp1: Float = 0
+        var lp2: Float = 0
+        var state: UInt32 = 19483
+        for i in 0..<count {
+            let sec = Float(i) / Float(sampleRate)
+            let t = sec / Float(duration)
+            // Rolling multi-peak distant thunder envelope
+            let attack = min(1.0, sec / 0.08)
+            let rumbleMod: Float = 0.65 + 0.35 * sin(sec * 5.8) * cos(sec * 2.3)
+            let env = attack * exp(-t * 2.6) * rumbleMod
+
+            state = state &* 1664525 &+ 1013904223
+            let white = (Float(state & 0xFFFF) / 32768.0) - 1.0
+            // Deep sub-bass low-pass (~140Hz rumble) + subtle crackle on first 0.25s
+            lp1 += (white - lp1) * 0.032
+            lp2 += (lp1 - lp2) * 0.025
+            let crack = (sec < 0.22 ? (white * exp(-sec * 16.0) * 0.14) : 0)
+            ch[i] = max(-0.90, min(0.90, lp2 * env * 3.8 + crack))
+        }
+        return buf
+    }
+
+    /// Seamless 3.0s cozy rain-on-window ambience loop (soft pink-ish noise + gentle micro-patter)
+    private func makeRainAmbienceBuffer() -> AVAudioPCMBuffer? {
+        let duration = 3.0
+        let count = Int(sampleRate * duration)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+            return nil
+        }
+        buf.frameLength = AVAudioFrameCount(count)
+        guard let ch = buf.floatChannelData?[0] else { return nil }
+
+        var b0: Float = 0, b1: Float = 0, b2: Float = 0
+        var state: UInt32 = 42197
+        var raw = [Float](repeating: 0, count: count)
+
+        for i in 0..<count {
+            state = state &* 1664525 &+ 1013904223
+            let white = (Float(state & 0xFFFF) / 32768.0) - 1.0
+            // 3-pole warm rain filter (soft pink/brownish spectrum, zero harsh hiss)
+            b0 = 0.992 * b0 + white * 0.045
+            b1 = 0.945 * b1 + white * 0.090
+            b2 = 0.720 * b2 + white * 0.140
+            var sample = (b0 + b1 + b2 * 0.35) * 0.55
+
+            // Subtle sparse soft raindrop patter ticks
+            if (state & 0x3FF) == 0 {
+                sample += white * 0.18
+            }
+            raw[i] = sample
+        }
+
+        // Crossfade loop seam over 2200 samples (~50ms) for 100% click-free seamless looping!
+        let fadeLen = 2200
+        for i in 0..<count {
+            ch[i] = max(-0.75, min(0.75, raw[i]))
+        }
+        for i in 0..<fadeLen {
+            let alpha = Float(i) / Float(fadeLen)
+            let tailIdx = count - fadeLen + i
+            ch[tailIdx] = raw[tailIdx] * (1.0 - alpha) + raw[i] * alpha
         }
         return buf
     }

@@ -3,13 +3,18 @@ import SwiftUI
 struct ControlPopoverView: View {
     @ObservedObject var preferences: SnowPreferences
     let onSummonSnowball: () -> Void
+    let onPlaceSnowplow: () -> Void
+    let onTriggerLightning: () -> Void
     let onMeltSnow: () -> Void
     let onClearSnow: () -> Void
     let onQuit: () -> Void
 
+    private var isRain: Bool { preferences.weatherMode == .rain }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             headerSection
+            weatherModeSection
             Divider()
             quickModesSection
             Divider()
@@ -22,7 +27,7 @@ struct ControlPopoverView: View {
             footerGuideSection
         }
         .padding(14)
-        .frame(width: 304)
+        .frame(width: 306)
     }
 
     // MARK: - Header
@@ -33,13 +38,15 @@ struct ControlPopoverView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color(red: 0.25, green: 0.56, blue: 0.92), Color(red: 0.45, green: 0.78, blue: 0.98)],
+                            colors: isRain
+                                ? [Color(red: 0.24, green: 0.34, blue: 0.58), Color(red: 0.36, green: 0.56, blue: 0.80)]
+                                : [Color(red: 0.25, green: 0.56, blue: 0.92), Color(red: 0.45, green: 0.78, blue: 0.98)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
                     )
                     .frame(width: 30, height: 30)
-                Image(systemName: "snowflake")
+                Image(systemName: isRain ? "cloud.rain.fill" : "snowflake")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.white)
             }
@@ -69,9 +76,13 @@ struct ControlPopoverView: View {
     private var statusText: String {
         if preferences.isPaused { return "일시정지됨" }
         if preferences.isAutoPausedByFullScreen { return "전체화면 앱 감지 — 자동 절전" }
+        if isRain {
+            return "비 내리는 중 · \(preferences.intensity.label(for: .rain))"
+        }
+        if preferences.isPlacingSnowplow { return "제설차 놓을 위치를 클릭하세요" }
         if preferences.isPlayMode { return "눈놀이 모드 활성 중" }
         if preferences.isMelting { return "눈이 서서히 녹는 중..." }
-        return "눈덩이 \(preferences.activeSnowballCount) · 눈사람 \(preferences.activeSnowmanCount)"
+        return "눈덩이 \(preferences.activeSnowballCount) · 눈사람 \(preferences.activeSnowmanCount) · 제설차 \(preferences.activeSnowplowCount)"
     }
 
     private var statusColor: Color {
@@ -80,11 +91,35 @@ struct ControlPopoverView: View {
         return .secondary
     }
 
+    // MARK: - Weather Switch (Snow / Rain)
+
+    private var weatherModeSection: some View {
+        Picker("", selection: $preferences.weatherMode) {
+            Text("❄️ 눈").tag(WeatherMode.snow)
+            Text("🌧️ 비").tag(WeatherMode.rain)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
     // MARK: - Quick Modes
 
     private var quickModesSection: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
+        HStack(spacing: 8) {
+            if isRain {
+                Toggle(isOn: $preferences.lightningEnabled) {
+                    Label(
+                        preferences.lightningEnabled ? "번개 켜짐" : "번개 꺼짐",
+                        systemImage: preferences.lightningEnabled ? "bolt.fill" : "bolt.slash.fill"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                }
+                .toggleStyle(.button)
+                .tint(preferences.lightningEnabled ? .indigo : .secondary)
+                .controlSize(.regular)
+                .frame(maxWidth: .infinity)
+                .help("비 모드에서 자동 천둥·번개 효과를 켜거나 끕니다")
+            } else {
                 Toggle(isOn: $preferences.isPlayMode) {
                     Label("눈놀이 모드", systemImage: "hand.draw.fill")
                         .font(.system(size: 12, weight: .medium))
@@ -93,35 +128,35 @@ struct ControlPopoverView: View {
                 .controlSize(.regular)
                 .frame(maxWidth: .infinity)
                 .help("클릭을 눈 인터랙션에 전용 할당합니다 (⌘⇧S)")
-
-                Picker("", selection: $preferences.behindWindows) {
-                    Text("창 위").tag(false)
-                    Text("배경만").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 118)
-                .help("열린 창 위에도 눈을 쌓을지, 배경화면 뒤에만 내릴지 전환합니다")
             }
+
+            Picker("", selection: $preferences.behindWindows) {
+                Text("창 위").tag(false)
+                Text("배경만").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 118)
+            .help("열린 창 위에도 효과를 표시할지, 배경화면 뒤에만 표시할지 전환합니다")
         }
     }
 
-    // MARK: - Weather Controls
+    // MARK: - Weather Sliders
 
     private var weatherSlidersSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("강설량")
+                    Text(isRain ? "강수량" : "강설량")
                         .font(.system(size: 12, weight: .medium))
                     Spacer()
-                    Text(preferences.intensity.rawValue)
+                    Text(preferences.intensity.label(for: preferences.weatherMode))
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
                 Picker("", selection: $preferences.intensity) {
                     ForEach(SnowIntensity.allCases) { level in
-                        Text(level.rawValue).tag(level)
+                        Text(level.label(for: preferences.weatherMode)).tag(level)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -141,22 +176,24 @@ struct ControlPopoverView: View {
                     .controlSize(.small)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("최대 적설 높이")
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                    Text(preferences.maxSnowDepth.rawValue)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                }
-                Picker("", selection: $preferences.maxSnowDepth) {
-                    ForEach(SnowDepthPreset.allCases) { preset in
-                        Text(preset.rawValue).tag(preset)
+            if !isRain {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("최대 적설 높이")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        Text(preferences.maxSnowDepth.rawValue)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
                     }
+                    Picker("", selection: $preferences.maxSnowDepth) {
+                        ForEach(SnowDepthPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
             }
         }
     }
@@ -168,42 +205,86 @@ struct ControlPopoverView: View {
         return w > 0 ? "우풍 \(pct)%" : "좌풍 \(pct)%"
     }
 
-    // MARK: - Snow Actions
+    // MARK: - Actions
 
     private var actionsSection: some View {
-        HStack(spacing: 6) {
-            Button {
-                onSummonSnowball()
-            } label: {
-                Label("눈덩이", systemImage: "circle.fill")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("화면에 새 눈덩이를 하나 떨어뜨립니다")
+        VStack(spacing: 6) {
+            if isRain {
+                HStack(spacing: 6) {
+                    Button {
+                        onTriggerLightning()
+                    } label: {
+                        Label("번개 치기", systemImage: "bolt.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .controlSize(.small)
+                    .disabled(!preferences.lightningEnabled)
+                    .help(preferences.lightningEnabled ? "지금 바로 하늘에 번개와 천둥 소리를 울립니다" : "번개가 꺼져 있습니다 (위에서 '번개 켜짐'으로 전환하세요)")
 
-            Button {
-                onMeltSnow()
-            } label: {
-                Label("녹이기", systemImage: "sun.max")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("쌓인 눈과 눈사람을 서서히 녹입니다 (⌘⇧C)")
+                    Button {
+                        onClearSnow()
+                    } label: {
+                        Label("물기 닦기", systemImage: "drop.triangle")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("창 위의 물기와 남은 눈을 깨끗이 치웁니다")
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        onPlaceSnowplow()
+                    } label: {
+                        Label("제설차 놓기", systemImage: "car.side.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .help("제설차를 꺼내 원하는 창·위젯·바닥 위에 내려놓아 눈을 치웁니다 (⌘⇧T)")
 
-            Button {
-                onClearSnow()
-            } label: {
-                Label("치우기", systemImage: "trash")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
+                    Button {
+                        onSummonSnowball()
+                    } label: {
+                        Label("눈덩이", systemImage: "circle.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("화면에 새 눈덩이를 하나 떨어뜨립니다")
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        onMeltSnow()
+                    } label: {
+                        Label("녹이기", systemImage: "sun.max")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("쌓인 눈과 눈사람을 서서히 녹입니다 (⌘⇧C)")
+
+                    Button {
+                        onClearSnow()
+                    } label: {
+                        Label("모두 치우기", systemImage: "trash")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("쌓인 눈과 오브젝트를 즉시 치웁니다")
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("쌓인 눈을 즉시 치웁니다")
         }
     }
 
@@ -213,7 +294,7 @@ struct ControlPopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Toggle(isOn: $preferences.soundEnabled) {
-                    Label("효과음", systemImage: preferences.soundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    Label(isRain ? "빗소리·효과음" : "효과음", systemImage: preferences.soundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .font(.system(size: 12))
                 }
                 .toggleStyle(.checkbox)
@@ -248,10 +329,16 @@ struct ControlPopoverView: View {
                 Text("조작 팁")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(.secondary)
-                Text("• 커서로 쌓인 눈을 쓸면 눈이 밀리고 눈덩이가 굴러요")
-                Text("• 눈덩이를 잡아 다른 눈덩이 위에 올리면 눈사람 완성!")
-                Text("• ⌥(Option) 드래그로 바로 뭉치기 · 눈사람 우클릭 꾸미기")
-                Text("• 단축키: ⌘⇧S 눈놀이 · ⌘⇧P 일시정지 · ⌘⇧C 녹이기")
+                if isRain {
+                    Text("• 창·위젯에 빗방울과 유리 광택 반사가 맺히고 흘러내려요")
+                    Text("• 창 위 물방울을 커서로 쓱 닦아내거나 빗속을 휘저을 수 있어요")
+                    Text("• '물기 닦기'(⌘⇧C)로 창 위 물방울과 습기를 한 번에 닦아냅니다")
+                } else {
+                    Text("• 커서로 쌓인 눈을 쓸면 눈이 밀리고 눈덩이가 굴러요")
+                    Text("• 눈덩이를 잡아 다른 눈덩이 위에 올리면 눈사람 완성!")
+                    Text("• 제설차 놓기(⌘⇧T) 후 드래그해 눈 치우기 (우클릭: 방향 전환)")
+                    Text("• ⌥(Option) 드래그로 바로 뭉치기 · 눈사람 우클릭 꾸미기")
+                }
             }
             .font(.system(size: 10.5))
             .foregroundColor(.secondary)

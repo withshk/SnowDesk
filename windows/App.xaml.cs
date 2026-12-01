@@ -32,6 +32,8 @@ public partial class App : Application
         _trayManager = new TrayManager(
             _preferences,
             onSummonSnowball: () => _overlayManager.SummonSnowballOnActiveScreen(),
+            onPlaceSnowplow: () => _overlayManager.StartSnowplowPlacement(),
+            onTriggerLightning: () => _overlayManager.TriggerLightningOnActiveScreen(),
             onMeltSnow: () => _overlayManager.TriggerMelt(),
             onClearSnow: () => _overlayManager.ClearAllSnow(),
             onQuit: () => Shutdown()
@@ -50,6 +52,9 @@ public partial class App : Application
                     break;
                 case HotkeyAction.MeltSnow:
                     _overlayManager.TriggerMelt();
+                    break;
+                case HotkeyAction.PlaceSnowplow:
+                    _overlayManager.StartSnowplowPlacement();
                     break;
             }
         });

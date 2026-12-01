@@ -23,6 +23,7 @@ public sealed class SnowCanvasElement : FrameworkElement
 
     private readonly BitmapSource[] _flakeSprites = new BitmapSource[3];
     private readonly BitmapSource _sphereSprite;
+    private readonly BitmapSource _glassDropletSprite;
 
     // Frozen brushes & pens for zero-allocation 60fps rendering
     private readonly Brush _shadowUnderBrush;
@@ -63,6 +64,7 @@ public sealed class SnowCanvasElement : FrameworkElement
         _flakeSprites[1] = CreateSoftFlakeBitmap(32, 0.30, 0.68);
         _flakeSprites[2] = CreateSoftFlakeBitmap(32, 0.52, 0.86);
         _sphereSprite = CreateSnowSphereBitmap(144);
+        _glassDropletSprite = CreateGlassDropletBitmap(64);
 
         _shadowUnderBrush = FrozenBrush(Color.FromArgb(36, 46, 76, 122));
         _groundShadowBrush = FrozenBrush(Color.FromArgb(54, 36, 66, 112));
@@ -118,7 +120,7 @@ public sealed class SnowCanvasElement : FrameworkElement
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         _lastEventTicks = Environment.TickCount64;
 
-        if (World.HandleMouseDown(simPt, alt, _preferences.IsPlayMode))
+        if (World.HandleMouseDown(simPt, alt, _preferences.IsPlayMode, _preferences))
         {
             CaptureMouse();
             e.Handled = true;
@@ -155,7 +157,7 @@ public sealed class SnowCanvasElement : FrameworkElement
     protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseRightButtonDown(e);
-        if (World.HandleRightMouseDown(ToSimPoint(e.GetPosition(this))))
+        if (World.HandleRightMouseDown(ToSimPoint(e.GetPosition(this)), _preferences))
         {
             e.Handled = true;
         }
@@ -163,9 +165,7 @@ public sealed class SnowCanvasElement : FrameworkElement
 
     public void UpdateCursorShape()
     {
-        if (World.GrabbedTarget.HasValue)
-            Cursor = Cursors.Hand;
-        else if (World.HoveredTarget.HasValue)
+        if (_preferences.IsPlacingSnowplow || World.GrabbedTarget.HasValue || World.HoveredTarget.HasValue)
             Cursor = Cursors.Hand;
         else if (_preferences.IsPlayMode || (Keyboard.Modifiers & ModifierKeys.Alt) != 0)
             Cursor = Cursors.Cross;
@@ -241,6 +241,67 @@ public sealed class SnowCanvasElement : FrameworkElement
         return rtb;
     }
 
+    private static BitmapSource CreateGlassDropletBitmap(int size)
+    {
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            double c = size * 0.5;
+            double r = size * 0.33;
+
+            // Soft underside drop shadow
+            var shadowGrad = new RadialGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(128, 12, 34, 68), 0.45),
+                    new(Color.FromArgb(0, 12, 34, 68), 1.0)
+                });
+            shadowGrad.Freeze();
+            dc.DrawEllipse(shadowGrad, null, new Point(c + size * 0.02, c + size * 0.055), r * 1.12, r * 1.12);
+
+            // Refractive lens interior (darker top refraction -> luminous lower caustic)
+            var lensGrad = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(112, 26, 62, 112), 0.0),
+                    new(Color.FromArgb(40, 112, 184, 240), 0.52),
+                    new(Color.FromArgb(196, 214, 245, 255), 1.0)
+                },
+                new Point(0.5, 0.0),
+                new Point(0.5, 1.0));
+            lensGrad.Freeze();
+
+            var rimPen = FrozenPen(Color.FromArgb(122, 62, 118, 184), size * 0.022);
+            dc.DrawEllipse(lensGrad, rimPen, new Point(c, c), r, r);
+
+            // Lower inner caustic crescent highlight
+            var caustic = new RadialGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(230, 242, 252, 255), 0.0),
+                    new(Color.FromArgb(0, 194, 235, 255), 1.0)
+                });
+            caustic.Freeze();
+            dc.PushClip(new EllipseGeometry(new Point(c, c), r, r));
+            dc.DrawEllipse(caustic, null, new Point(c + r * 0.08, c + r * 0.58), r * 0.60, r * 0.52);
+            dc.Pop();
+
+            // Upper-left crisp specular glint
+            var specBrush = FrozenBrush(Color.FromArgb(245, 255, 255, 255));
+            dc.PushTransform(new TranslateTransform(c - r * 0.34, c - r * 0.34));
+            dc.PushTransform(new RotateTransform(-30));
+            dc.DrawEllipse(specBrush, null, new Point(0, 0), r * 0.24, r * 0.14);
+            dc.Pop();
+            dc.Pop();
+            dc.DrawEllipse(FrozenBrush(Color.FromArgb(185, 255, 255, 255)), null, new Point(c + r * 0.26, c - r * 0.18), r * 0.09, r * 0.09);
+        }
+
+        var rtb = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+        rtb.Freeze();
+        return rtb;
+    }
+
     // MARK: - Main Render Pass
 
     protected override void OnRender(DrawingContext dc)
@@ -248,17 +309,28 @@ public sealed class SnowCanvasElement : FrameworkElement
         if (ActualWidth <= 1 || ActualHeight <= 1) return;
         _animPhase += 0.06;
 
-        // 1. Background snowflakes
-        DrawSnowflakes(dc, foreground: false);
+        double lightningBoost = World.ActiveLightning?.Intensity ?? 0.0;
 
-        // 2. Plush KoiArt snowdrifts on windows, Taskbar, and screen floor
+        // 1. Background snowflakes, lightning veil & distant rain
+        DrawSnowflakes(dc, foreground: false);
+        if (World.ActiveLightning != null)
+            DrawLightning(dc, World.ActiveLightning);
+        DrawRaindrops(dc, foreground: false);
+
+        // 1.5 Glossy non-boxy window glass reflections & optical rain beads
+        DrawWindowGlassReflections(dc, lightningBoost);
+        DrawGlassDropletsAndTrails(dc, lightningBoost);
+
+        // 2. Wet top sheen & plush KoiArt snowdrifts on windows, Taskbar, and screen floor
         foreach (var id in World.OrderedSurfaceIds)
         {
-            if (World.Surfaces.TryGetValue(id, out var surface) && surface.HasVisibleSnow)
-            {
+            if (!World.Surfaces.TryGetValue(id, out var surface)) continue;
+            if (surface.Wetness > 0.04)
+                DrawWetSurfaceSheen(dc, surface, lightningBoost);
+            if (surface.HasVisibleSnow)
                 DrawSnowSurface(dc, surface);
-            }
         }
+        DrawRainRipples(dc);
 
         // 3. Snap preview halo
         if (World.SnapPreview.HasValue)
@@ -284,18 +356,46 @@ public sealed class SnowCanvasElement : FrameworkElement
             DrawSnowball(dc, ball, highlighted);
         }
 
-        // 6. Burst particles, knocked-off accessories & celebration sparkles
+        // 5.5 Mini Snowplows (and placement ghost preview)
+        foreach (var plow in World.Snowplows)
+        {
+            bool highlighted =
+                (World.HoveredTarget is { Kind: TargetKind.Snowplow } h && h.Id == plow.Id) ||
+                (World.GrabbedTarget is { Kind: TargetKind.Snowplow } g && g.Id == plow.Id);
+            DrawSnowplow(dc, plow, highlighted);
+        }
+        if (_preferences.IsPlacingSnowplow && World.PlowPlacementCursor.HasValue)
+        {
+            var pt = World.PlowPlacementCursor.Value;
+            DrawPlacementGuide(dc, pt);
+            var ghost = new Snowplow(pt.X, pt.Y, _preferences.SnowplowPlacementFacingRight, new Random(1))
+            {
+                BeaconPhase = _animPhase * 2.4,
+                FadeAlpha = 0.86
+            };
+            DrawSnowplow(dc, ghost, highlighted: false);
+        }
+
+        // 6. Burst particles, rain splashes, foreground rain, glints, squeegee wipe, accessories & sparkles
         DrawBurstParticles(dc);
+        DrawRainSplashes(dc);
+        DrawRaindrops(dc, foreground: true);
+        DrawGlassGlints(dc);
+        if (World.WipeSweep != null)
+            DrawWipeSweep(dc, World.WipeSweep);
         DrawFallingAccessories(dc);
         DrawSparkles(dc);
 
         // 7. Crisp foreground snowflakes
         DrawSnowflakes(dc, foreground: true);
 
-        // 8. Play Mode subtle floating banner
-        if (_isPrimaryScreen && _preferences.IsPlayMode)
+        // 8. Mode subtle floating banner
+        if (_isPrimaryScreen)
         {
-            DrawPlayModeBanner(dc);
+            if (_preferences.IsPlacingSnowplow)
+                DrawModeBanner(dc, "🚜 제설차 배치  ·  원하는 창·작업표시줄·바닥 클릭해서 놓기  (우클릭: 방향 전환 · ESC: 취소)");
+            else if (_preferences.IsPlayMode)
+                DrawModeBanner(dc, "❄️ 눈놀이 모드  ·  드래그로 눈 뭉치기·던지기·쌓기  (Ctrl+Shift+S 해제)");
         }
     }
 
@@ -343,9 +443,11 @@ public sealed class SnowCanvasElement : FrameworkElement
                 if (h > maxH) maxH = h;
                 pts.Add(new Point(wx, ToDrawY(surface.Y + h)));
             }
-            if (maxH <= 0.7) continue;
+            if (maxH <= 0.15) continue;
 
-            double baseDrawY = ToDrawY(surface.Y - (surface.IsWindow ? 2.5 : 1.0));
+            double maturity = Math.Min(1.0, maxH / 4.8);
+            double smoothAlpha = 0.18 + 0.82 * Math.Sqrt(maturity);
+            double baseDrawY = ToDrawY(surface.Y - ((surface.IsWindow ? 1.8 : 0.8) * maturity));
             double leftX = pts[0].X;
             double rightX = pts[^1].X;
 
@@ -382,6 +484,7 @@ public sealed class SnowCanvasElement : FrameworkElement
             fillGeo.Freeze();
             strokeGeo.Freeze();
 
+            dc.PushOpacity(smoothAlpha);
             // Subtle under-shadow for contrast against light windows
             dc.PushTransform(new TranslateTransform(0, 2.0));
             dc.DrawGeometry(_shadowUnderBrush, null, fillGeo);
@@ -402,6 +505,7 @@ public sealed class SnowCanvasElement : FrameworkElement
             dc.DrawGeometry(grad, null, fillGeo);
             dc.DrawGeometry(null, _driftHighlightPen, strokeGeo);
             dc.DrawGeometry(null, _driftRimPen, strokeGeo);
+            dc.Pop();
         }
     }
 
@@ -856,11 +960,414 @@ public sealed class SnowCanvasElement : FrameworkElement
         }
     }
 
-    private void DrawPlayModeBanner(DrawingContext dc)
+    // MARK: - Rain, Glossy Glass Reflections, Optical Droplets, Lightning & Squeegee Wipe
+
+    private void DrawRaindrops(DrawingContext dc, bool foreground)
+    {
+        for (int i = 0; i < World.Raindrops.Count; i++)
+        {
+            var drop = World.Raindrops[i];
+            bool isFg = drop.Depth >= 0.65;
+            if (isFg != foreground) continue;
+
+            double spd = Math.Max(1.0, Math.Sqrt(drop.Vx * drop.Vx + drop.Vy * drop.Vy));
+            double ux = drop.Vx / spd;
+            double uy = drop.Vy / spd;
+
+            var head = new Point(drop.X, ToDrawY(drop.Y));
+            var tail = new Point(drop.X - ux * drop.Length, ToDrawY(drop.Y - uy * drop.Length));
+            byte alpha = (byte)Math.Clamp(drop.Opacity * 255.0, 0, 255);
+            var pen = new Pen(FrozenBrush(Color.FromArgb(alpha, 219, 240, 255)), drop.Thickness)
+            {
+                StartLineCap = PenLineCap.Round,
+                EndLineCap = PenLineCap.Round
+            };
+            dc.DrawLine(pen, tail, head);
+        }
+    }
+
+    private void DrawWindowGlassReflections(DrawingContext dc, double lightningBoost)
+    {
+        bool isRain = _preferences.WeatherMode == WeatherMode.Rain;
+        foreach (var id in World.OrderedSurfaceIds)
+        {
+            if (!World.Surfaces.TryGetValue(id, out var surface)) continue;
+            if (!surface.IsWindow || surface.VisibleGlassRects.Count == 0) continue;
+
+            double w = Math.Min(1.0, surface.Wetness);
+            if (w <= 0.03 && !(isRain && lightningBoost > 0.03)) continue;
+
+            double dragGlide = surface.Rect.X * 0.65 + surface.Rect.Y * 0.28;
+            double drift = Math.Sin(_animPhase * 0.22) * 32.0;
+            double surfW = Math.Max(80.0, surface.Rect.Width);
+            double midX = surface.Rect.X + surface.Rect.Width * 0.5;
+            double baseCenter = midX + Math.Sin((dragGlide + drift) * 0.0060) * (surfW * 0.28);
+
+            foreach (var gr in surface.VisibleGlassRects)
+            {
+                if (gr.Width < 28 || gr.Height < 28) continue;
+                double drawTop = ToDrawY(gr.Y + gr.Height);
+                var drawRect = new Rect(gr.X, drawTop, gr.Width, gr.Height);
+
+                dc.PushClip(new RectangleGeometry(drawRect, 8, 8));
+
+                // 1. Paired wide + razor-crisp diagonal skylight glass sheen (silky vertical falloff, zero boxy border!)
+                double h = drawRect.Height;
+                const double tilt = 0.52;
+                (double CenterX, double HalfW, double Alpha, Color Col)[] bands =
+                {
+                    (baseCenter, Math.Clamp(surfW * 0.15, 28, 115), 0.088 * w + 0.18 * lightningBoost, Color.FromRgb(224, 245, 255)),
+                    (baseCenter + Math.Min(72, surfW * 0.16), Math.Clamp(surfW * 0.038, 8, 24), 0.145 * w + 0.30 * lightningBoost, Color.FromRgb(250, 253, 255))
+                };
+
+                foreach (var b in bands)
+                {
+                    if (b.Alpha <= 0.004) continue;
+                    double cxTop = b.CenterX + h * tilt * 0.5;
+                    double cxBot = b.CenterX - h * tilt * 0.5;
+
+                    var geo = new StreamGeometry();
+                    using (var ctx = geo.Open())
+                    {
+                        ctx.BeginFigure(new Point(cxTop - b.HalfW, drawRect.Top), true, true);
+                        ctx.LineTo(new Point(cxTop + b.HalfW, drawRect.Top), false, false);
+                        ctx.LineTo(new Point(cxBot + b.HalfW, drawRect.Bottom), false, false);
+                        ctx.LineTo(new Point(cxBot - b.HalfW, drawRect.Bottom), false, false);
+                    }
+                    geo.Freeze();
+
+                    byte aPeak = (byte)Math.Clamp(b.Alpha * 255.0, 0, 220);
+                    var brush = new LinearGradientBrush(
+                        new GradientStopCollection
+                        {
+                            new(Color.FromArgb(0, b.Col.R, b.Col.G, b.Col.B), 0.0),
+                            new(Color.FromArgb(aPeak, b.Col.R, b.Col.G, b.Col.B), 0.5),
+                            new(Color.FromArgb(0, b.Col.R, b.Col.G, b.Col.B), 1.0)
+                        },
+                        new Point(0.0, 0.25),
+                        new Point(1.0, 0.75));
+                    brush.Freeze();
+
+                    var vMask = new LinearGradientBrush(
+                        new GradientStopCollection
+                        {
+                            new(Color.FromArgb(255, 255, 255, 255), 0.0),
+                            new(Color.FromArgb(145, 255, 255, 255), 0.55),
+                            new(Color.FromArgb(14, 255, 255, 255), 1.0)
+                        },
+                        new Point(0.5, 0.0),
+                        new Point(0.5, 1.0));
+                    vMask.Freeze();
+
+                    dc.PushOpacityMask(vMask);
+                    dc.DrawGeometry(brush, null, geo);
+                    dc.Pop();
+                }
+
+                // 2. Corner-feathered top bevel highlight (no vertical/bottom boxy frame!)
+                double rimAlpha = Math.Clamp(0.30 * w + 0.42 * lightningBoost, 0, 0.85);
+                var rimGrad = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new(Color.FromArgb(0, 240, 250, 255), 0.06),
+                        new(Color.FromArgb((byte)(rimAlpha * 255), 240, 250, 255), 0.24),
+                        new(Color.FromArgb((byte)(rimAlpha * 255), 240, 250, 255), 0.76),
+                        new(Color.FromArgb(0, 240, 250, 255), 0.94)
+                    },
+                    new Point(0, 0.5),
+                    new Point(1, 0.5));
+                rimGrad.Freeze();
+                dc.DrawRectangle(rimGrad, null, new Rect(drawRect.Left, drawRect.Top, drawRect.Width, 2.0));
+
+                dc.Pop();
+            }
+        }
+    }
+
+    private void DrawWetSurfaceSheen(DrawingContext dc, SnowSurface surface, double lightningBoost)
+    {
+        int count = surface.BinCount;
+        if (count < 2) return;
+        double w = surface.Wetness;
+
+        int i = 0;
+        while (i < count)
+        {
+            while (i < count && !surface.VisibleMask[i]) i++;
+            if (i >= count) break;
+            int segStart = i;
+            while (i < count && surface.VisibleMask[i]) i++;
+            int segEnd = i - 1;
+            if (segEnd <= segStart) continue;
+
+            double x0 = surface.WorldX(segStart);
+            double x1 = surface.WorldX(segEnd);
+            double span = x1 - x0;
+            if (span < 8) continue;
+
+            double shimmer = 0.80 + 0.20 * Math.Sin(_animPhase * 1.8 + x0 * 0.02);
+            double peakAlpha = Math.Min(0.85, (0.30 * w + 0.32 * lightningBoost) * shimmer);
+            double filmH = 1.6 * w + 0.4;
+            double drawY = ToDrawY(surface.Y + filmH);
+
+            var sheenGrad = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(0, 230, 247, 255), 0.0),
+                    new(Color.FromArgb((byte)(peakAlpha * 255), 230, 247, 255), 0.16),
+                    new(Color.FromArgb((byte)(peakAlpha * 255), 230, 247, 255), 0.84),
+                    new(Color.FromArgb(0, 230, 247, 255), 1.0)
+                },
+                new Point(0, 0.5),
+                new Point(1, 0.5));
+            sheenGrad.Freeze();
+            dc.DrawRectangle(sheenGrad, null, new Rect(x0, drawY, span, filmH + 0.6));
+        }
+    }
+
+    private void DrawGlassDropletsAndTrails(DrawingContext dc, double lightningBoost)
+    {
+        if (World.GlassDroplets.Count == 0) return;
+
+        // 1. Delicate wet trickle trails
+        for (int i = 0; i < World.GlassDroplets.Count; i++)
+        {
+            var d = World.GlassDroplets[i];
+            if (d.Trail.Count < 2 || !World.Surfaces.TryGetValue(d.SurfaceId, out var surf)) continue;
+            for (int k = 0; k < d.Trail.Count - 1; k++)
+            {
+                double t = (k + 1.0) / d.Trail.Count;
+                var p0 = new Point(surf.Rect.X + d.Trail[k].X, ToDrawY(surf.Rect.Y + d.Trail[k].Y));
+                var p1 = new Point(surf.Rect.X + d.Trail[k + 1].X, ToDrawY(surf.Rect.Y + d.Trail[k + 1].Y));
+                byte a = (byte)Math.Clamp(0.26 * t * d.FadeAlpha * 255.0, 0, 255);
+                var pen = new Pen(FrozenBrush(Color.FromArgb(a, 214, 242, 255)), Math.Max(0.7, d.Radius * 0.34 * t))
+                {
+                    StartLineCap = PenLineCap.Round,
+                    EndLineCap = PenLineCap.Round
+                };
+                dc.DrawLine(pen, p0, p1);
+            }
+        }
+
+        // 2. Optical refractive glass droplets
+        for (int i = 0; i < World.GlassDroplets.Count; i++)
+        {
+            var d = World.GlassDroplets[i];
+            if (!World.Surfaces.TryGetValue(d.SurfaceId, out var surf)) continue;
+            double wx = surf.Rect.X + d.LocalX;
+            double dy = ToDrawY(surf.Rect.Y + d.LocalY);
+            double hw = d.Radius * 1.52;
+            double hh = d.Radius * 1.52 * d.StretchY;
+
+            dc.PushOpacity(Math.Clamp(d.FadeAlpha + lightningBoost * 0.15, 0, 1));
+            dc.DrawImage(_glassDropletSprite, new Rect(wx - hw, dy - hh, hw * 2, hh * 2));
+            dc.Pop();
+        }
+    }
+
+    private void DrawRainRipples(DrawingContext dc)
+    {
+        for (int i = 0; i < World.RainRipples.Count; i++)
+        {
+            var r = World.RainRipples[i];
+            double fade = Math.Max(0, 1.0 - r.Progress);
+            byte a = (byte)Math.Clamp(0.52 * fade * 255.0, 0, 255);
+            var pen = FrozenPen(Color.FromArgb(a, 214, 240, 255), 1.15);
+            dc.DrawEllipse(null, pen, new Point(r.X, ToDrawY(r.Y)), r.Radius, Math.Max(1.4, r.Radius * 0.24));
+        }
+    }
+
+    private void DrawRainSplashes(DrawingContext dc)
+    {
+        for (int i = 0; i < World.RainSplashes.Count; i++)
+        {
+            var s = World.RainSplashes[i];
+            byte a = (byte)Math.Clamp(s.Alpha * 0.82 * 255.0, 0, 255);
+            dc.DrawEllipse(FrozenBrush(Color.FromArgb(a, 219, 242, 255)), null, new Point(s.X, ToDrawY(s.Y)), s.Radius, s.Radius);
+        }
+    }
+
+    private void DrawGlassGlints(DrawingContext dc)
+    {
+        for (int i = 0; i < World.GlassGlints.Count; i++)
+        {
+            var g = World.GlassGlints[i];
+            double a = g.Alpha;
+            if (a <= 0.02) continue;
+            double r = g.Radius * (0.45 + 0.55 * a);
+            double dy = ToDrawY(g.Y);
+            var pen = FrozenPen(Color.FromArgb((byte)(a * 185), 240, 250, 255), 1.3);
+            dc.DrawLine(pen, new Point(g.X - r, dy), new Point(g.X + r, dy));
+            dc.DrawLine(pen, new Point(g.X, dy - r * 0.55), new Point(g.X, dy + r * 0.55));
+            dc.DrawEllipse(FrozenBrush(Color.FromArgb((byte)(a * 225), 255, 255, 255)), null, new Point(g.X, dy), r * 0.22, r * 0.22);
+        }
+    }
+
+    private void DrawLightning(DrawingContext dc, LightningBolt bolt)
+    {
+        double intensity = bolt.Intensity;
+        if (intensity <= 0.01) return;
+
+        byte veilA = (byte)Math.Clamp(bolt.PeakVeilAlpha * intensity * 255.0, 0, 120);
+        dc.DrawRectangle(FrozenBrush(Color.FromArgb(veilA, 209, 230, 255)), null, new Rect(0, 0, ActualWidth, ActualHeight));
+
+        var auraPen = FrozenPen(Color.FromArgb((byte)(0.34 * intensity * 255), 153, 204, 255), 9.0);
+        var corePen = FrozenPen(Color.FromArgb((byte)(0.96 * intensity * 255), 245, 250, 255), 2.6);
+        foreach (var (a, b) in bolt.MainSegments)
+        {
+            var pa = new Point(a.X, ToDrawY(a.Y));
+            var pb = new Point(b.X, ToDrawY(b.Y));
+            dc.DrawLine(auraPen, pa, pb);
+            dc.DrawLine(corePen, pa, pb);
+        }
+
+        var bAura = FrozenPen(Color.FromArgb((byte)(0.24 * intensity * 255), 158, 209, 255), 4.5);
+        var bCore = FrozenPen(Color.FromArgb((byte)(0.78 * intensity * 255), 235, 245, 255), 1.3);
+        foreach (var (a, b) in bolt.BranchSegments)
+        {
+            var pa = new Point(a.X, ToDrawY(a.Y));
+            var pb = new Point(b.X, ToDrawY(b.Y));
+            dc.DrawLine(bAura, pa, pb);
+            dc.DrawLine(bCore, pa, pb);
+        }
+    }
+
+    private void DrawWipeSweep(DrawingContext dc, WipeSweepState sweep)
+    {
+        double drawY = ToDrawY(sweep.Y);
+        const double trailH = 54.0;
+        var washGrad = new LinearGradientBrush(
+            new GradientStopCollection
+            {
+                new(Color.FromArgb(0, 194, 230, 255), 0.0),
+                new(Color.FromArgb(72, 214, 242, 255), 1.0)
+            },
+            new Point(0.5, 0.0),
+            new Point(0.5, 1.0));
+        washGrad.Freeze();
+        dc.DrawRectangle(washGrad, null, new Rect(0, drawY - trailH, ActualWidth, trailH));
+
+        var bladePen = FrozenPen(Color.FromArgb(235, 245, 252, 255), 2.8);
+        dc.DrawLine(bladePen, new Point(0, drawY), new Point(ActualWidth, drawY));
+    }
+
+    // MARK: - Cute Illustrated Mini Snowplow
+
+    private void DrawPlacementGuide(DrawingContext dc, Point simPt)
+    {
+        double drawX = simPt.X;
+        double drawY = ToDrawY(simPt.Y);
+        double len = 34 + Math.Sin(_animPhase * 2.5) * 4;
+        var pen = FrozenPen(Color.FromArgb(210, 255, 189, 64), 2.2);
+        dc.DrawLine(pen, new Point(drawX, drawY + 4), new Point(drawX, drawY + len));
+        dc.DrawLine(pen, new Point(drawX - 5.5, drawY + len - 5.5), new Point(drawX, drawY + len));
+        dc.DrawLine(pen, new Point(drawX + 5.5, drawY + len - 5.5), new Point(drawX, drawY + len));
+    }
+
+    private void DrawSnowplow(DrawingContext dc, Snowplow plow, bool highlighted)
+    {
+        double alpha = Math.Clamp(plow.FadeAlpha, 0.0, 1.0);
+        if (alpha <= 0.02) return;
+
+        double dir = plow.FacingRight ? 1.0 : -1.0;
+        double sy = plow.SquashY;
+        double sx = 1.0 / Math.Sqrt(Math.Max(0.65, sy));
+        double rumble = (plow.IsGrounded && !plow.IsGrabbed)
+            ? Math.Sin(plow.EngineRumblePhase) * (0.45 + plow.BladeLoad * 0.65)
+            : 0;
+        double drawBaseY = ToDrawY(plow.Y + rumble);
+
+        dc.PushOpacity(alpha);
+
+        if (plow.IsGrounded)
+            dc.DrawEllipse(_groundShadowBrush, null, new Point(plow.X, drawBaseY), 27, 3.2);
+
+        dc.PushTransform(new TranslateTransform(plow.X, drawBaseY));
+        dc.PushTransform(new ScaleTransform(dir * sx, sy));
+
+        // Warm golden headlight cone ahead
+        var beamGeo = new StreamGeometry();
+        using (var ctx = beamGeo.Open())
+        {
+            ctx.BeginFigure(new Point(17, -13), true, true);
+            ctx.LineTo(new Point(58, -21), false, false);
+            ctx.LineTo(new Point(58, -1), false, false);
+            ctx.LineTo(new Point(17, -8), false, false);
+        }
+        beamGeo.Freeze();
+        var beamGrad = new LinearGradientBrush(
+            Color.FromArgb(68, 255, 235, 143),
+            Color.FromArgb(0, 255, 235, 143),
+            new Point(0, 0.5),
+            new Point(1, 0.5));
+        beamGrad.Freeze();
+        dc.DrawGeometry(beamGrad, null, beamGeo);
+
+        if (highlighted)
+            dc.DrawEllipse(null, FrozenPen(Color.FromArgb(224, 255, 194, 72), 2.2), new Point(3, -14), 31, 31);
+
+        // Chassis & rear hopper bed
+        dc.DrawRoundedRectangle(FrozenBrush(Color.FromRgb(56, 64, 79)), null, new Rect(-21, -10.0, 41, 5.5), 2.5, 2.5);
+        dc.DrawRoundedRectangle(FrozenBrush(Color.FromRgb(217, 82, 41)), null, new Rect(-21.5, -18.5, 22.0, 9.5), 2.5, 2.5);
+        dc.DrawRectangle(FrozenBrush(Color.FromArgb(242, 250, 199, 61)), null, new Rect(-21, -13.4, 21, 2.2));
+
+        // Snow mound in hopper bed
+        var hopperSnow = new StreamGeometry();
+        using (var ctx = hopperSnow.Open())
+        {
+            ctx.BeginFigure(new Point(-20, -18.2), true, true);
+            ctx.QuadraticBezierTo(new Point(-10.5, -24.0), new Point(-1, -18.2), false, false);
+        }
+        dc.DrawGeometry(FrozenBrush(Color.FromArgb(245, 248, 252, 255)), null, hopperSnow);
+
+        // Cab & windshield
+        dc.DrawRoundedRectangle(FrozenBrush(Color.FromRgb(240, 107, 46)), FrozenPen(Color.FromArgb(140, 166, 56, 20), 1.0), new Rect(-1.5, -25.5, 20.5, 17.0), 4.5, 4.5);
+        dc.DrawRoundedRectangle(FrozenBrush(Color.FromArgb(245, 189, 230, 255)), null, new Rect(4.5, -23.0, 12.2, 8.2), 2.5, 2.5);
+        dc.DrawLine(FrozenPen(Color.FromArgb(190, 255, 255, 255), 1.5), new Point(7.0, -21.5), new Point(11.2, -16.2));
+        dc.DrawEllipse(FrozenBrush(Color.FromRgb(255, 242, 166)), null, new Point(18.5, -11.2), 2.0, 2.0);
+
+        // Flashing amber roof beacon
+        double pulse = 0.5 + 0.5 * Math.Sin(plow.BeaconPhase);
+        double glowR = 5.5 + pulse * 5.5;
+        dc.DrawEllipse(FrozenBrush(Color.FromArgb((byte)((0.18 + pulse * 0.34) * 255), 255, 194, 41)), null, new Point(7.5, -27.6), glowR, glowR);
+        dc.DrawEllipse(FrozenBrush(Color.FromRgb(255, (byte)(178 + pulse * 64), 36)), null, new Point(7.5, -27.6), 2.6, 2.3);
+
+        // Push arm & curved metallic blade
+        dc.DrawLine(FrozenPen(Color.FromRgb(76, 89, 107), 2.6), new Point(18.0, -7.2), new Point(24.5, -7.6));
+        var bladeGeo = new StreamGeometry();
+        using (var ctx = bladeGeo.Open())
+        {
+            ctx.BeginFigure(new Point(24.5, -2.0), true, true);
+            ctx.QuadraticBezierTo(new Point(26.7, -10.5), new Point(32.3, -17.0), true, true);
+            ctx.LineTo(new Point(28.5, -17.8), true, true);
+            ctx.QuadraticBezierTo(new Point(23.7, -10.8), new Point(21.9, -3.4), true, true);
+        }
+        dc.DrawGeometry(FrozenBrush(Color.FromRgb(209, 224, 240)), FrozenPen(Color.FromArgb(215, 82, 102, 128), 1.0), bladeGeo);
+        dc.DrawLine(FrozenPen(Color.FromRgb(255, 204, 36), 2.2), new Point(26.9, -13.2), new Point(30.9, -16.8));
+
+        // Wheels + spinning spokes
+        var tireBrush = FrozenBrush(Color.FromRgb(41, 48, 61));
+        var hubBrush = FrozenBrush(Color.FromRgb(217, 227, 240));
+        var spokePen = FrozenPen(Color.FromRgb(82, 97, 117), 1.3);
+        foreach (double wx in new[] { -13.0, 11.0 })
+        {
+            dc.DrawEllipse(tireBrush, null, new Point(wx, -5.5), 5.6, 5.6);
+            dc.DrawEllipse(hubBrush, null, new Point(wx, -5.5), 2.8, 2.8);
+            double dx = Math.Cos(plow.WheelAngle) * 2.8;
+            double dy = -Math.Sin(plow.WheelAngle) * 2.8;
+            dc.DrawLine(spokePen, new Point(wx - dx, -5.5 - dy), new Point(wx + dx, -5.5 + dy));
+        }
+
+        dc.Pop();
+        dc.Pop();
+        dc.Pop();
+    }
+
+    private void DrawModeBanner(DrawingContext dc, string text)
     {
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         var ft = new FormattedText(
-            "❄️ 눈놀이 모드  ·  드래그로 눈 뭉치기·던지기·쌓기  (Ctrl+Shift+S 해제)",
+            text,
             CultureInfo.CurrentUICulture,
             FlowDirection.LeftToRight,
             new Typeface(new FontFamily("Segoe UI, Malgun Gothic"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),

@@ -1,6 +1,13 @@
 import Foundation
 import Combine
 
+enum WeatherMode: String, CaseIterable, Identifiable {
+    case snow = "눈"
+    case rain = "비"
+
+    var id: String { rawValue }
+}
+
 enum SnowIntensity: String, CaseIterable, Identifiable {
     case light = "잔잔함"
     case medium = "보통"
@@ -8,6 +15,37 @@ enum SnowIntensity: String, CaseIterable, Identifiable {
     case blizzard = "폭설"
 
     var id: String { rawValue }
+
+    func label(for mode: WeatherMode) -> String {
+        switch mode {
+        case .snow: return rawValue
+        case .rain:
+            switch self {
+            case .light: return "가랑비"
+            case .medium: return "보통비"
+            case .heavy: return "장대비"
+            case .blizzard: return "폭우"
+            }
+        }
+    }
+
+    var raindropsPerSecondPer1000Pt: Double {
+        switch self {
+        case .light: return 65
+        case .medium: return 155
+        case .heavy: return 290
+        case .blizzard: return 460
+        }
+    }
+
+    var maxRaindropsPer1000Pt: Int {
+        switch self {
+        case .light: return 95
+        case .medium: return 210
+        case .heavy: return 360
+        case .blizzard: return 540
+        }
+    }
 
     var flakesPerSecondPer1000Pt: Double {
         switch self {
@@ -68,6 +106,16 @@ final class SnowPreferences: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var isPlayMode: Bool = false
     @Published var isMelting: Bool = false
+    @Published var isPlacingSnowplow: Bool = false
+    @Published var snowplowPlacementFacingRight: Bool = true
+
+    @Published var weatherMode: WeatherMode {
+        didSet { defaults.set(weatherMode.rawValue, forKey: "weatherMode") }
+    }
+
+    @Published var lightningEnabled: Bool {
+        didSet { defaults.set(lightningEnabled, forKey: "lightningEnabled") }
+    }
 
     @Published var behindWindows: Bool {
         didSet { defaults.set(behindWindows, forKey: "behindWindows") }
@@ -106,8 +154,15 @@ final class SnowPreferences: ObservableObject {
     @Published var isLowPowerActive: Bool = false
     @Published var activeSnowballCount: Int = 0
     @Published var activeSnowmanCount: Int = 0
+    @Published var activeSnowplowCount: Int = 0
 
     init() {
+        if let rawMode = defaults.string(forKey: "weatherMode"), let parsedMode = WeatherMode(rawValue: rawMode) {
+            self.weatherMode = parsedMode
+        } else {
+            self.weatherMode = .snow
+        }
+        self.lightningEnabled = defaults.object(forKey: "lightningEnabled") as? Bool ?? true
         self.behindWindows = defaults.object(forKey: "behindWindows") as? Bool ?? false
         if let raw = defaults.string(forKey: "intensity"), let parsed = SnowIntensity(rawValue: raw) {
             self.intensity = parsed

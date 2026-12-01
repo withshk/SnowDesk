@@ -28,7 +28,8 @@ final class SnowCanvasView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.isOpaque = false
-        layer?.drawsAsynchronously = true
+        // Synchronous VSync-locked layer presentation eliminates async triple-buffer lag behind dragged windows!
+        layer?.drawsAsynchronously = false
 
         buildSpritesAndGradients()
     }
@@ -51,7 +52,7 @@ final class SnowCanvasView: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         let opt = event.modifierFlags.contains(.option)
         lastEventTime = CACurrentMediaTime()
-        _ = world.handleMouseDown(at: pt, optionPressed: opt, playMode: preferences.isPlayMode)
+        _ = world.handleMouseDown(at: pt, optionPressed: opt, playMode: preferences.isPlayMode, preferences: preferences)
         updateCursorShape()
     }
 
@@ -72,11 +73,14 @@ final class SnowCanvasView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        _ = world.handleRightMouseDown(at: pt)
+        let opt = event.modifierFlags.contains(.option)
+        _ = world.handleRightMouseDown(at: pt, optionPressed: opt, preferences: preferences)
     }
 
     func updateCursorShape() {
-        if world.grabbedTarget != nil {
+        if preferences.isPlacingSnowplow {
+            NSCursor.closedHand.set()
+        } else if world.grabbedTarget != nil {
             NSCursor.closedHand.set()
         } else if world.hoveredTarget != nil {
             NSCursor.openHand.set()
@@ -229,6 +233,15 @@ final class SnowCanvasView: NSView {
             drawSnowball(ball, highlighted: isHighlighted, in: ctx)
         }
 
+        // 5.5 Draggable mini snowplows + placement ghost preview
+        for plow in world.snowplows {
+            let isHighlighted = (world.hoveredTarget == .snowplow(plow.id) || world.grabbedTarget == .snowplow(plow.id))
+            drawSnowplow(plow, highlighted: isHighlighted, in: ctx)
+        }
+        if preferences.isPlacingSnowplow, let pt = world.plowPlacementCursor {
+            drawSnowplowPlacementPreview(at: pt, facingRight: preferences.snowplowPlacementFacingRight, in: ctx)
+        }
+
         // 6. Burst particles, sparkles, and spinning knocked-off accessories
         drawBurstParticles(in: ctx)
         drawFallingAccessories(in: ctx)
@@ -237,9 +250,19 @@ final class SnowCanvasView: NSView {
         // 7. Foreground snowflakes (crisp close flakes passing in front)
         drawSnowflakes(in: ctx, foreground: true)
 
-        // 8. Subtle Play Mode pill banner on primary screen so user always knows Play Mode is active
-        if isPrimaryScreen && preferences.isPlayMode {
-            drawPlayModeBanner(in: ctx)
+        // 8. Subtle mode pill banner on primary screen
+        if isPrimaryScreen {
+            if preferences.isPlacingSnowplow {
+                drawModeBanner(
+                    text: "🚜 제설차 배치  ·  원하는 창·위젯·바닥 클릭해서 놓기  (우클릭: 방향 전환 · ESC: 취소)",
+                    in: ctx
+                )
+            } else if preferences.isPlayMode {
+                drawModeBanner(
+                    text: "❄️ 눈놀이 모드  ·  드래그로 눈 뭉치기·던지기·쌓기  (⌘⇧S 해제)",
+                    in: ctx
+                )
+            }
         }
     }
 
@@ -248,6 +271,8 @@ final class SnowCanvasView: NSView {
     private func drawSnowflakes(in ctx: CGContext, foreground: Bool) {
         guard flakeSprites.count == 3 else { return }
         ctx.saveGState()
+        // Pre-blurred radial bokeh sprites blit twice as fast at .low interpolation with identical visual softness
+        ctx.interpolationQuality = .low
         for flake in world.snowflakes {
             let isFg = flake.depth >= 0.72
             if isFg != foreground { continue }
@@ -267,17 +292,17 @@ final class SnowCanvasView: NSView {
         let count = surface.binCount
         guard count >= 2, let driftGradient else { return }
 
-        // Split into contiguous visible segments so snow never stretches across occluding front windows!
+        // Split into contiguous visible segments with silky frost-to-pillow fade-in (zero abrupt popping!)
         var i = 0
         while i < count {
-            while i < count && (!surface.visibleMask[i] || surface.heights[i] <= 0.45) {
+            while i < count && (!surface.visibleMask[i] || surface.heights[i] <= 0.12) {
                 i += 1
             }
             if i >= count { break }
 
             let segStart = max(0, i - 1)
             var j = i
-            while j < count && surface.visibleMask[j] && surface.heights[j] > 0.35 {
+            while j < count && surface.visibleMask[j] && surface.heights[j] > 0.08 {
                 j += 1
             }
             let segEnd = min(count - 1, j)
@@ -285,30 +310,49 @@ final class SnowCanvasView: NSView {
 
             guard segEnd > segStart else { continue }
 
-            // Compute max height in this segment for gradient bounds
+            // Compute top & base contours along ledgeY(atWorldX:) so tilted Stage Manager cards hug flush!
             var maxH: CGFloat = 0
+            for k in segStart...segEnd {
+                if surface.visibleMask[k] && surface.heights[k] > maxH {
+                    maxH = surface.heights[k]
+                }
+            }
+            guard maxH > 0.15 else { continue }
+
+            // Smooth frost-to-snow maturity factor (0 -> 1 over first 4.8pt): eliminates rigid abrupt pop-in!
+            let maturity = min(1.0, maxH / 4.8)
+            let smoothAlpha = 0.18 + 0.82 * sqrt(maturity)
+            let targetInset: CGFloat = (surface.isWindow || surface.isWidget || surface.isStageManager) ? 1.8 : 0.8
+            let baseInset = targetInset * maturity
+
+            var minBaseY: CGFloat = .greatestFiniteMagnitude
+            var maxTopY: CGFloat = -.greatestFiniteMagnitude
             var pts: [CGPoint] = []
             pts.reserveCapacity(segEnd - segStart + 1)
 
             for k in segStart...segEnd {
                 let wx = surface.worldX(forBin: k)
-                let h = (surface.visibleMask[k]) ? surface.heights[k] : 0
-                if h > maxH { maxH = h }
-                pts.append(CGPoint(x: wx, y: surface.y + h))
+                let ly = surface.ledgeY(atWorldX: wx)
+                let h = surface.visibleMask[k] ? surface.heights[k] : 0
+                let ty = ly + h
+                let by = ly - baseInset
+                if by < minBaseY { minBaseY = by }
+                if ty > maxTopY { maxTopY = ty }
+                pts.append(CGPoint(x: wx, y: ty))
             }
-            guard maxH > 0.7 else { continue }
 
-            let baseY = surface.y - (surface.isWindow ? 2.5 : 1.0)
             let leftX = pts.first!.x
             let rightX = pts.last!.x
+            let leftBaseY = surface.ledgeY(atWorldX: leftX) - baseInset
+            let rightBaseY = surface.ledgeY(atWorldX: rightX) - baseInset
 
-            // Build smooth quadratic midpoint spline along top profile
+            // Build smooth quadratic midpoint spline along top profile and straight sloped base edge
             let fillPath = CGMutablePath()
             let topStrokePath = CGMutablePath()
 
-            fillPath.move(to: CGPoint(x: leftX, y: baseY))
-            fillPath.addLine(to: CGPoint(x: leftX, y: max(baseY, pts[0].y)))
-            topStrokePath.move(to: CGPoint(x: leftX, y: max(baseY, pts[0].y)))
+            fillPath.move(to: CGPoint(x: leftX, y: leftBaseY))
+            fillPath.addLine(to: CGPoint(x: leftX, y: max(leftBaseY, pts[0].y)))
+            topStrokePath.move(to: CGPoint(x: leftX, y: max(leftBaseY, pts[0].y)))
 
             if pts.count == 2 {
                 fillPath.addLine(to: pts[1])
@@ -327,43 +371,48 @@ final class SnowCanvasView: NSView {
                 topStrokePath.addLine(to: last)
             }
 
-            fillPath.addLine(to: CGPoint(x: rightX, y: baseY))
+            fillPath.addLine(to: CGPoint(x: rightX, y: rightBaseY))
             fillPath.closeSubpath()
 
-            // Fast vector contact under-shadow (zero expensive per-frame Gaussian blur!)
             ctx.saveGState()
-            ctx.translateBy(x: 0, y: -2.0)
+            ctx.setAlpha(smoothAlpha)
+
+            // Whisper-soft contact under-shadow (gentle depth without hard edges)
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: -1.6)
             ctx.addPath(fillPath)
-            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.18, 0.30, 0.48, 0.14])!)
+            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.22, 0.34, 0.52, 0.09 * maturity])!)
             ctx.fillPath()
             ctx.restoreGState()
 
-            // Clipped vertical snow gradient
+            // Clipped vertical velvety snow gradient
             ctx.saveGState()
             ctx.addPath(fillPath)
             ctx.clip()
             ctx.drawLinearGradient(
                 driftGradient,
-                start: CGPoint(x: leftX, y: surface.y + maxH + 1),
-                end: CGPoint(x: leftX, y: baseY),
+                start: CGPoint(x: leftX, y: maxTopY + 1),
+                end: CGPoint(x: leftX, y: minBaseY),
                 options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
             )
             ctx.restoreGState()
 
-            // Crisp luminous white top highlight rim
+            // Feathered soft luminous top highlight
             ctx.saveGState()
             ctx.addPath(topStrokePath)
-            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.92])!)
-            ctx.setLineWidth(1.5)
+            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.72])!)
+            ctx.setLineWidth(1.6)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.strokePath()
 
-            // Delicate cool edge line for light-mode contrast
+            // Subtle pastel-ice contrast veil (soft, never harsh)
             ctx.addPath(topStrokePath)
-            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.56, 0.72, 0.88, 0.28])!)
+            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.62, 0.76, 0.90, 0.16 * maturity])!)
             ctx.setLineWidth(0.75)
             ctx.strokePath()
+            ctx.restoreGState()
+
             ctx.restoreGState()
         }
     }
@@ -977,8 +1026,206 @@ final class SnowCanvasView: NSView {
         }
     }
 
-    private func drawPlayModeBanner(in ctx: CGContext) {
-        let text = "❄️ 눈놀이 모드  ·  드래그로 눈 뭉치기·던지기·쌓기  (⌘⇧S 해제)" as NSString
+    // MARK: - Cute Illustrated Mini Snowplow
+
+    private func drawSnowplowPlacementPreview(at point: CGPoint, facingRight: Bool, in ctx: CGContext) {
+        let preview = Snowplow(x: point.x, y: point.y, facingRight: facingRight)
+        preview.beaconPhase = animPhase * 2.4
+        preview.fadeAlpha = 0.86
+
+        // Subtle vertical drop guide arrow under cursor
+        ctx.saveGState()
+        let guideLen: CGFloat = 34 + sin(animPhase * 2.5) * 4
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.72, 0.25, 0.78])!)
+        ctx.setLineWidth(2.0)
+        ctx.setLineDash(phase: -animPhase * 8, lengths: [4, 4])
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: point.x, y: point.y - 4))
+        ctx.addLine(to: CGPoint(x: point.x, y: point.y - guideLen))
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: point.x - 5, y: point.y - guideLen + 5))
+        ctx.addLine(to: CGPoint(x: point.x, y: point.y - guideLen))
+        ctx.addLine(to: CGPoint(x: point.x + 5, y: point.y - guideLen + 5))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        drawSnowplow(preview, highlighted: true, in: ctx)
+    }
+
+    private func drawSnowplow(_ plow: Snowplow, highlighted: Bool, in ctx: CGContext) {
+        let dir: CGFloat = plow.facingRight ? 1.0 : -1.0
+        let sy = plow.squashY
+        let sx = 1.0 / sqrt(max(0.65, sy))
+        let rumbleY = (plow.isGrounded && !plow.isGrabbed)
+            ? sin(plow.engineRumblePhase) * (0.45 + plow.bladeLoad * 0.65)
+            : 0
+
+        ctx.saveGState()
+        ctx.setAlpha(max(0, min(1, plow.fadeAlpha)))
+
+        // Ground contact shadow
+        if plow.isGrounded {
+            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.12, 0.22, 0.38, 0.24])!)
+            ctx.fillEllipse(in: CGRect(x: plow.x - 27, y: plow.y - 2.5, width: 54, height: 6))
+        }
+
+        ctx.translateBy(x: plow.x, y: plow.y + rumbleY)
+        ctx.scaleBy(x: dir * sx, y: sy)
+
+        // Interactive hover / grab glowing ring
+        if highlighted {
+            let haloRect = CGRect(x: -29, y: -3, width: 64, height: 36)
+            let haloPath = CGPath(roundedRect: haloRect, cornerWidth: 11, cornerHeight: 11, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(haloPath)
+            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.76, 0.28, 0.90])!)
+            ctx.setLineWidth(2.2)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        // 1. Warm golden headlight beam projecting onto snow ahead!
+        let beamPath = CGMutablePath()
+        beamPath.move(to: CGPoint(x: 18, y: 12))
+        beamPath.addLine(to: CGPoint(x: 56, y: 20))
+        beamPath.addLine(to: CGPoint(x: 56, y: 1))
+        beamPath.addLine(to: CGPoint(x: 18, y: 8))
+        beamPath.closeSubpath()
+        ctx.saveGState()
+        ctx.addPath(beamPath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.92, 0.56, 0.22])!)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 2. Chassis undercarriage
+        let chassis = CGPath(roundedRect: CGRect(x: -21, y: 4.5, width: 41, height: 5.5), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+        ctx.addPath(chassis)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.22, 0.25, 0.31, 1.0])!)
+        ctx.fillPath()
+
+        // 3. Rear mini snow/salt hopper bed
+        let bedPath = CGPath(roundedRect: CGRect(x: -21.5, y: 9.0, width: 22.0, height: 9.5), cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+        ctx.addPath(bedPath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.85, 0.32, 0.16, 1.0])!)
+        ctx.fillPath()
+        // Tiny frosted snow mound inside the hopper
+        let hopperSnow = CGMutablePath()
+        hopperSnow.move(to: CGPoint(x: -20, y: 18.2))
+        hopperSnow.addQuadCurve(to: CGPoint(x: -1, y: 18.2), control: CGPoint(x: -10.5, y: 24.0))
+        hopperSnow.closeSubpath()
+        ctx.addPath(hopperSnow)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.97, 0.99, 1.0, 0.96])!)
+        ctx.fillPath()
+        // Bed accent stripe
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.98, 0.78, 0.24, 0.95])!)
+        ctx.fill(CGRect(x: -21, y: 11.2, width: 21, height: 2.2))
+
+        // 4. Cozy rounded cab (winter orange-vermilion)
+        let cabRect = CGRect(x: -1.5, y: 8.5, width: 20.5, height: 17.0)
+        let cabPath = CGPath(roundedRect: cabRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+        ctx.addPath(cabPath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.94, 0.42, 0.18, 1.0])!)
+        ctx.fillPath()
+        ctx.addPath(cabPath)
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.65, 0.22, 0.08, 0.55])!)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        // Cab windshield glass (cozy ice-sky blue + specular sheen)
+        let winRect = CGRect(x: 4.5, y: 14.8, width: 12.2, height: 8.2)
+        let winPath = CGPath(roundedRect: winRect, cornerWidth: 2.5, cornerHeight: 2.5, transform: nil)
+        ctx.addPath(winPath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.74, 0.90, 1.0, 0.96])!)
+        ctx.fillPath()
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.75])!)
+        ctx.setLineWidth(1.5)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 7.0, y: 21.5))
+        ctx.addLine(to: CGPoint(x: 11.2, y: 16.2))
+        ctx.strokePath()
+
+        // Warm glowing front headlight
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.95, 0.65, 1.0])!)
+        ctx.fillEllipse(in: CGRect(x: 16.5, y: 9.2, width: 4.0, height: 4.0))
+
+        // 5. Blinking amber warning beacon on top of cab!
+        let beaconPulse = 0.5 + 0.5 * sin(plow.beaconPhase)
+        let beaconCenter = CGPoint(x: 7.5, y: 27.6)
+        // Soft pulsing glow halo
+        let glowR = 5.5 + beaconPulse * 5.0
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.76, 0.16, 0.18 + beaconPulse * 0.34])!)
+        ctx.fillEllipse(in: CGRect(x: beaconCenter.x - glowR, y: beaconCenter.y - glowR, width: glowR * 2, height: glowR * 2))
+        // Beacon dome
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.68 + beaconPulse * 0.25, 0.12, 1.0])!)
+        ctx.fillEllipse(in: CGRect(x: beaconCenter.x - 2.6, y: 25.2, width: 5.2, height: 4.6))
+
+        // 6. Hydraulic push arm + curved steel front snowplow blade!
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.30, 0.35, 0.42, 1.0])!)
+        ctx.setLineWidth(2.6)
+        ctx.setLineCap(.round)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 18.0, y: 7.2))
+        ctx.addLine(to: CGPoint(x: 24.5, y: 7.6))
+        ctx.strokePath()
+
+        // Curved steel blade scooping snow
+        let bladeTilt = plow.bladeLoad * 0.08
+        ctx.saveGState()
+        ctx.translateBy(x: 24.5, y: 2.0)
+        ctx.rotate(by: -bladeTilt)
+
+        let bladePath = CGMutablePath()
+        bladePath.move(to: CGPoint(x: 0.0, y: 0.0))
+        bladePath.addQuadCurve(to: CGPoint(x: 7.8, y: 15.0), control: CGPoint(x: 2.2, y: 8.5))
+        bladePath.addLine(to: CGPoint(x: 4.0, y: 15.8))
+        bladePath.addQuadCurve(to: CGPoint(x: -2.6, y: 1.4), control: CGPoint(x: -0.8, y: 8.8))
+        bladePath.closeSubpath()
+
+        ctx.addPath(bladePath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.82, 0.88, 0.94, 1.0])!)
+        ctx.fillPath()
+        ctx.addPath(bladePath)
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.32, 0.40, 0.50, 0.85])!)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        // Safety yellow accent along upper blade edge
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 0.80, 0.14, 1.0])!)
+        ctx.setLineWidth(2.2)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: 2.4, y: 11.2))
+        ctx.addLine(to: CGPoint(x: 6.4, y: 14.8))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 7. Spinning rubber wheels with hubcaps
+        let wheelCenters: [CGPoint] = [CGPoint(x: -13.0, y: 5.5), CGPoint(x: 11.0, y: 5.5)]
+        for wc in wheelCenters {
+            let wr: CGFloat = 5.6
+            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.16, 0.19, 0.24, 1.0])!)
+            ctx.fillEllipse(in: CGRect(x: wc.x - wr, y: wc.y - wr, width: wr * 2, height: wr * 2))
+
+            let hr: CGFloat = 2.8
+            ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.85, 0.89, 0.94, 1.0])!)
+            ctx.fillEllipse(in: CGRect(x: wc.x - hr, y: wc.y - hr, width: hr * 2, height: hr * 2))
+
+            // Rotating wheel spoke mark so rolling visibly turns the tires!
+            let a = plow.wheelAngle * dir
+            ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [0.35, 0.40, 0.48, 0.9])!)
+            ctx.setLineWidth(1.1)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: wc.x + cos(a) * hr, y: wc.y + sin(a) * hr))
+            ctx.addLine(to: CGPoint(x: wc.x - cos(a) * hr, y: wc.y - sin(a) * hr))
+            ctx.strokePath()
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func drawModeBanner(text rawText: String, in ctx: CGContext) {
+        let text = rawText as NSString
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
             .foregroundColor: NSColor.white
