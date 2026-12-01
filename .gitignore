@@ -1,0 +1,14 @@
+# macOS / Swift
+.build/
+.swiftpm/
+build/
+dist/
+*.xcuserdata/
+.DS_Store
+
+# Windows / .NET
+windows/bin/
+windows/obj/
+windows/publish/
+*.user
+*.suo

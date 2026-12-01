@@ -1,0 +1,271 @@
+import SwiftUI
+
+struct ControlPopoverView: View {
+    @ObservedObject var preferences: SnowPreferences
+    let onSummonSnowball: () -> Void
+    let onMeltSnow: () -> Void
+    let onClearSnow: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerSection
+            Divider()
+            quickModesSection
+            Divider()
+            weatherSlidersSection
+            Divider()
+            actionsSection
+            Divider()
+            audioAndSystemSection
+            Divider()
+            footerGuideSection
+        }
+        .padding(14)
+        .frame(width: 304)
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.25, green: 0.56, blue: 0.92), Color(red: 0.45, green: 0.78, blue: 0.98)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 30, height: 30)
+                Image(systemName: "snowflake")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("SnowDesk")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(statusText)
+                    .font(.system(size: 11))
+                    .foregroundColor(statusColor)
+            }
+
+            Spacer()
+
+            Button {
+                preferences.isPaused.toggle()
+            } label: {
+                Image(systemName: preferences.isPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 28, height: 26)
+            }
+            .buttonStyle(.bordered)
+            .help(preferences.isPaused ? "재개 (⌘⇧P)" : "일시정지 (⌘⇧P)")
+        }
+    }
+
+    private var statusText: String {
+        if preferences.isPaused { return "일시정지됨" }
+        if preferences.isAutoPausedByFullScreen { return "전체화면 앱 감지 — 자동 절전" }
+        if preferences.isPlayMode { return "눈놀이 모드 활성 중" }
+        if preferences.isMelting { return "눈이 서서히 녹는 중..." }
+        return "눈덩이 \(preferences.activeSnowballCount) · 눈사람 \(preferences.activeSnowmanCount)"
+    }
+
+    private var statusColor: Color {
+        if preferences.isPaused || preferences.isAutoPausedByFullScreen { return .orange }
+        if preferences.isPlayMode { return .accentColor }
+        return .secondary
+    }
+
+    // MARK: - Quick Modes
+
+    private var quickModesSection: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Toggle(isOn: $preferences.isPlayMode) {
+                    Label("눈놀이 모드", systemImage: "hand.draw.fill")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .toggleStyle(.button)
+                .controlSize(.regular)
+                .frame(maxWidth: .infinity)
+                .help("클릭을 눈 인터랙션에 전용 할당합니다 (⌘⇧S)")
+
+                Picker("", selection: $preferences.behindWindows) {
+                    Text("창 위").tag(false)
+                    Text("배경만").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 118)
+                .help("열린 창 위에도 눈을 쌓을지, 배경화면 뒤에만 내릴지 전환합니다")
+            }
+        }
+    }
+
+    // MARK: - Weather Controls
+
+    private var weatherSlidersSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("강설량")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(preferences.intensity.rawValue)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Picker("", selection: $preferences.intensity) {
+                    ForEach(SnowIntensity.allCases) { level in
+                        Text(level.rawValue).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("바람")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(windDescription)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Slider(value: $preferences.windStrength, in: -1.0...1.0)
+                    .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("최대 적설 높이")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(preferences.maxSnowDepth.rawValue)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                Picker("", selection: $preferences.maxSnowDepth) {
+                    ForEach(SnowDepthPreset.allCases) { preset in
+                        Text(preset.rawValue).tag(preset)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+        }
+    }
+
+    private var windDescription: String {
+        let w = preferences.windStrength
+        if abs(w) < 0.08 { return "고요함" }
+        let pct = Int(abs(w) * 100)
+        return w > 0 ? "우풍 \(pct)%" : "좌풍 \(pct)%"
+    }
+
+    // MARK: - Snow Actions
+
+    private var actionsSection: some View {
+        HStack(spacing: 6) {
+            Button {
+                onSummonSnowball()
+            } label: {
+                Label("눈덩이", systemImage: "circle.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("화면에 새 눈덩이를 하나 떨어뜨립니다")
+
+            Button {
+                onMeltSnow()
+            } label: {
+                Label("녹이기", systemImage: "sun.max")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("쌓인 눈과 눈사람을 서서히 녹입니다 (⌘⇧C)")
+
+            Button {
+                onClearSnow()
+            } label: {
+                Label("치우기", systemImage: "trash")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("쌓인 눈을 즉시 치웁니다")
+        }
+    }
+
+    // MARK: - Sound & Power Options
+
+    private var audioAndSystemSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Toggle(isOn: $preferences.soundEnabled) {
+                    Label("효과음", systemImage: preferences.soundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                        .font(.system(size: 12))
+                }
+                .toggleStyle(.checkbox)
+
+                Slider(value: $preferences.soundVolume, in: 0.0...1.0)
+                    .controlSize(.small)
+                    .disabled(!preferences.soundEnabled)
+            }
+
+            Toggle("전체화면 앱 실행 시 자동 절전", isOn: $preferences.autoPauseFullScreen)
+                .font(.system(size: 11.5))
+                .toggleStyle(.checkbox)
+
+            HStack {
+                Toggle("저전력 모드 시 프레임 절감 (30fps)", isOn: $preferences.lowPowerThrottling)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.checkbox)
+                if preferences.isLowPowerActive && preferences.lowPowerThrottling {
+                    Text("작동 중")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.orange)
+                }
+            }
+        }
+    }
+
+    // MARK: - Footer Tips & Quit
+
+    private var footerGuideSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("조작 팁")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Text("• 커서로 쌓인 눈을 쓸면 눈이 밀리고 눈덩이가 굴러요")
+                Text("• 눈덩이를 잡아 다른 눈덩이 위에 올리면 눈사람 완성!")
+                Text("• ⌥(Option) 드래그로 바로 뭉치기 · 눈사람 우클릭 꾸미기")
+                Text("• 단축키: ⌘⇧S 눈놀이 · ⌘⇧P 일시정지 · ⌘⇧C 녹이기")
+            }
+            .font(.system(size: 10.5))
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("SnowDesk 종료") {
+                    onQuit()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(.red.opacity(0.85))
+            }
+        }
+    }
+}

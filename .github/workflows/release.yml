@@ -1,0 +1,143 @@
+name: Build & Release SnowDesk (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS Universal (.dmg & .zip)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ github.event.inputs.version || '1.0.0' }}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Universal macOS App & DMG
+        env:
+          SNOWDESK_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          chmod +x build_app.sh package_dmg.sh
+          ./package_dmg.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: snowdesk-macos
+          path: |
+            dist/SnowDesk-v*-macOS-Universal.dmg
+            dist/SnowDesk-v*-macOS-Universal.zip
+
+  build-windows:
+    name: Build Windows x64 (.exe & .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("$env:GITHUB_REF_TYPE" -eq "tag") {
+            $ver = "$env:GITHUB_REF_NAME".TrimStart('v')
+          } else {
+            $ver = "${{ github.event.inputs.version }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish self-contained single-file Windows binary
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          dotnet publish windows/SnowDesk.Windows.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:Version=$ver `
+            -o dist/win-publish
+
+          New-Item -ItemType Directory -Force -Path dist/release | Out-Null
+          $exeOut = "dist/release/SnowDesk-v$ver-Windows-x64.exe"
+          Copy-Item "dist/win-publish/SnowDesk.exe" $exeOut
+
+          $zipOut = "dist/release/SnowDesk-v$ver-Windows-x64.zip"
+          Compress-Archive -Path $exeOut -DestinationPath $zipOut -Force
+          Get-ChildItem dist/release
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: snowdesk-windows
+          path: |
+            dist/release/SnowDesk-v*-Windows-x64.exe
+            dist/release/SnowDesk-v*-Windows-x64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release-assets/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SnowDesk ${{ github.ref_name }}
+          generate_release_notes: false
+          body: |
+            ## ❄️ SnowDesk ${{ github.ref_name }} (macOS & Windows)
+
+            배경화면과 열려 있는 창 위로 눈이 내려 쌓이고, 마우스로 눈을 밀어 눈덩이를 굴려 눈사람을 만들 수 있는 경량 네이티브 데스크톱 눈놀이 앱입니다.
+
+            ### 📥 다운로드
+            - **macOS (Apple Silicon & Intel 공용, macOS 14+)**: `SnowDesk-${{ github.ref_name }}-macOS-Universal.dmg`
+            - **Windows (Windows 10/11 64-bit, 설치 없이 바로 실행)**: `SnowDesk-${{ github.ref_name }}-Windows-x64.exe`
+
+            ### ✨ 주요 기능
+            - **창 & Dock / 작업표시줄 연동 적설**: 열려 있는 창 상단에 눈이 쌓이며, 창을 드래그하면 관성으로 눈이 반대쪽 끝으로 미끄러져 쏟아집니다.
+            - **클릭 방해 없는 스마트 하이브리드 조작**: 평소 클릭은 아래 앱으로 100% 통과하면서 커서 이동으로 눈을 밀고 눈덩이를 굴릴 수 있습니다.
+            - **눈덩이 & 눈사람 물리**: 눈덩이 2~3개를 쌓아 눈사람 완성(자동 모자/목도리/당근 코), 우클릭 꾸미기, 눈덩이 던지기·파쇄.
+            - **배경 전용 모드 / 멀티모니터 / 전체화면 자동 절전 / 저전력 30fps 절감 / 코드 합성 효과음**.
+
+            ### ⚠️ 최초 실행 안내 (미서명 오픈소스 배포)
+            - **macOS**: Apple 유료 공증 인증서 없이 배포되므로 최초 실행 시 보안 경고가 뜰 수 있습니다. `SnowDesk.app`을 응용 프로그램 폴더로 옮긴 뒤 **우클릭 → 열기** 또는 터미널에서 `xattr -cr /Applications/SnowDesk.app` 실행 후 열어주세요.
+            - **Windows**: Windows Defender SmartScreen 경고가 뜨면 **추가 정보 → 실행**을 눌러 실행해 주세요.
+          files: release-assets/*
