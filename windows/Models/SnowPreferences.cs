@@ -131,6 +131,7 @@ public sealed class SnowPreferences : INotifyPropertyChanged
         public WeatherMode WeatherMode { get; set; } = WeatherMode.Snow;
         public bool LightningEnabled { get; set; } = true;
         public bool BehindWindows { get; set; }
+        public bool AccumulateOnWindowBottoms { get; set; } = true;
         public SnowIntensity Intensity { get; set; } = SnowIntensity.Medium;
         public double WindStrength { get; set; } = 0.12;
         public SnowDepthPreset MaxSnowDepth { get; set; } = SnowDepthPreset.Normal;
@@ -156,6 +157,7 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     private WeatherMode _weatherMode = WeatherMode.Snow;
     private bool _lightningEnabled = true;
     private bool _behindWindows;
+    private bool _accumulateOnWindowBottoms = true;
     private SnowIntensity _intensity = SnowIntensity.Medium;
     private double _windStrength = 0.12;
     private SnowDepthPreset _maxSnowDepth = SnowDepthPreset.Normal;
@@ -216,6 +218,12 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     {
         get => _behindWindows;
         set => SetField(ref _behindWindows, value, persist: true);
+    }
+
+    public bool AccumulateOnWindowBottoms
+    {
+        get => _accumulateOnWindowBottoms;
+        set => SetField(ref _accumulateOnWindowBottoms, value, persist: true);
     }
 
     public SnowIntensity Intensity
@@ -314,6 +322,7 @@ public sealed class SnowPreferences : INotifyPropertyChanged
             _weatherMode = data.WeatherMode;
             _lightningEnabled = data.LightningEnabled;
             _behindWindows = data.BehindWindows;
+            _accumulateOnWindowBottoms = data.AccumulateOnWindowBottoms;
             _intensity = data.Intensity;
             _windStrength = Math.Clamp(data.WindStrength, -1.0, 1.0);
             _maxSnowDepth = data.MaxSnowDepth;
@@ -339,6 +348,7 @@ public sealed class SnowPreferences : INotifyPropertyChanged
                 WeatherMode = _weatherMode,
                 LightningEnabled = _lightningEnabled,
                 BehindWindows = _behindWindows,
+                AccumulateOnWindowBottoms = _accumulateOnWindowBottoms,
                 Intensity = _intensity,
                 WindStrength = _windStrength,
                 MaxSnowDepth = _maxSnowDepth,

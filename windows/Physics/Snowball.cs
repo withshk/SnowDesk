@@ -9,7 +9,6 @@ public readonly record struct SnowballSpeckle(double Angle, double DistFactor, d
 public sealed class Snowball
 {
     public const double MinRadius = 9.0;
-    public const double MaxRadius = 35.0;
 
     public Guid Id { get; } = Guid.NewGuid();
     public double X { get; set; }
@@ -33,7 +32,7 @@ public sealed class Snowball
     {
         X = x;
         Y = y;
-        Radius = Math.Clamp(radius, MinRadius, MaxRadius);
+        Radius = Math.Max(MinRadius, radius);
         Vx = vx;
         Vy = vy;
 
@@ -59,9 +58,10 @@ public sealed class Snowball
 
     public void Grow(double mass)
     {
-        if (mass <= 0 || Radius >= MaxRadius) return;
-        double area = Math.PI * Radius * Radius + mass * 16.5;
-        Radius = Math.Min(MaxRadius, Math.Sqrt(area / Math.PI));
+        if (mass <= 0) return;
+        // Realistic 3D sphere volume conservation (V ∝ r^3) calibrated for 100% path snow absorption
+        double vol = Radius * Radius * Radius + mass * 26.0;
+        Radius = Math.Cbrt(vol);
     }
 
     public void TriggerSquash(double amount)

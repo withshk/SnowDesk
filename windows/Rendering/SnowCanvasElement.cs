@@ -435,19 +435,51 @@ public sealed class SnowCanvasElement : FrameworkElement
             if (segEnd <= segStart) continue;
 
             double maxH = 0;
-            var pts = new List<Point>(segEnd - segStart + 1);
+            var pts = new List<Point>(segEnd - segStart + 3);
+            var ptHeights = new List<double>(segEnd - segStart + 3);
             for (int k = segStart; k <= segEnd; k++)
             {
                 double wx = surface.WorldX(k);
                 double h = surface.VisibleMask[k] ? surface.Heights[k] : 0;
+                if (surface.IsWindow || surface.IsWindowBottom)
+                {
+                    int edgeDist = Math.Min(k, count - 1 - k);
+                    if (edgeDist == 0) h = 0;
+                    else if (edgeDist == 1) h *= 0.62;
+                    else if (edgeDist == 2) h *= 0.90;
+                }
+                if (k == segStart + 1 && !surface.VisibleMask[segStart]) h *= 0.68;
+                if (k == segEnd - 1 && !surface.VisibleMask[segEnd]) h *= 0.68;
                 if (h > maxH) maxH = h;
                 pts.Add(new Point(wx, ToDrawY(surface.Y + h)));
+                ptHeights.Add(h);
             }
             if (maxH <= 0.15) continue;
 
+            if (pts.Count >= 3)
+            {
+                if (ptHeights[0] <= 0.05 && ptHeights[1] > 0.6)
+                {
+                    double sx = pts[0].X + (pts[1].X - pts[0].X) * 0.36;
+                    double sh = ptHeights[1] * 0.56;
+                    pts.Insert(1, new Point(sx, ToDrawY(surface.Y + sh)));
+                    ptHeights.Insert(1, sh);
+                }
+                int lastIdx = pts.Count - 1;
+                if (ptHeights[lastIdx] <= 0.05 && ptHeights[lastIdx - 1] > 0.6)
+                {
+                    double sx = pts[lastIdx - 1].X + (pts[lastIdx].X - pts[lastIdx - 1].X) * 0.64;
+                    double sh = ptHeights[lastIdx - 1] * 0.56;
+                    pts.Insert(lastIdx, new Point(sx, ToDrawY(surface.Y + sh)));
+                    ptHeights.Insert(lastIdx, sh);
+                }
+            }
+
             double maturity = Math.Min(1.0, maxH / 4.8);
             double smoothAlpha = 0.18 + 0.82 * Math.Sqrt(maturity);
-            double baseDrawY = ToDrawY(surface.Y - ((surface.IsWindow ? 1.8 : 0.8) * maturity));
+            double baseDrawY = ToDrawY(surface.Y - (((surface.IsWindow || surface.IsWindowBottom) ? 1.2 : 0.8) * maturity));
+            if (ptHeights[0] <= 0.05) pts[0] = new Point(pts[0].X, baseDrawY);
+            if (ptHeights[^1] <= 0.05) pts[^1] = new Point(pts[^1].X, baseDrawY);
             double leftX = pts[0].X;
             double rightX = pts[^1].X;
 

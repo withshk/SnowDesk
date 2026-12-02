@@ -492,20 +492,65 @@ final class MetalSnowView: NSView {
 
             let maturity = min(1.0, maxH / 4.8)
             let smoothAlpha = Float(0.18 + 0.82 * sqrt(maturity))
-            let targetInset: CGFloat = (surface.isWindow || surface.isWidget || surface.isStageManager) ? 1.8 : 0.8
+            let targetInset: CGFloat = surface.isStageManager ? 0.6 : ((surface.isWindow || surface.isWindowBottom || surface.isWidget) ? 1.2 : 0.8)
             let baseInset = targetInset * maturity
+            let isBoundedLedge = surface.isWindow || surface.isWindowBottom || surface.isWidget || surface.isStageManager || surface.id == .dock
 
-            // Sample smooth 2x subdivided points along quadratic midpoint curve so snowdrifts look silky curved!
-            var rawPts: [(x: CGFloat, baseY: CGFloat, topY: CGFloat)] = []
-            rawPts.reserveCapacity(segEnd - segStart + 1)
+            // Sample smooth 2x subdivided points along quadratic midpoint curve with rounded pillow end-caps
+            // so snowdrifts NEVER end in a hard vertical cliff at window/card/occlusion boundaries!
+            var rawPts: [(x: CGFloat, baseY: CGFloat, topY: CGFloat, h: CGFloat)] = []
+            rawPts.reserveCapacity(segEnd - segStart + 3)
             for k in segStart...segEnd {
                 let wx = surface.worldX(forBin: k)
                 let ly = surface.ledgeY(atWorldX: wx)
-                let h = surface.visibleMask[k] ? surface.heights[k] : 0
-                rawPts.append((x: wx, baseY: ly - baseInset, topY: ly + h))
+                var h = surface.visibleMask[k] ? surface.heights[k] : 0
+
+                if isBoundedLedge {
+                    let edgeDist = min(k, count - 1 - k)
+                    if edgeDist == 0 {
+                        h = 0
+                    } else if edgeDist == 1 {
+                        h *= 0.62
+                    } else if edgeDist == 2 {
+                        h *= 0.90
+                    }
+                }
+                // Soften transition right next to an occluded span cut (behind a front window or Dock)
+                if k == segStart + 1 && !surface.visibleMask[segStart] {
+                    h *= 0.68
+                }
+                if k == segEnd - 1 && !surface.visibleMask[segEnd] {
+                    h *= 0.68
+                }
+
+                let localInset = baseInset * min(1.0, h / 2.0)
+                rawPts.append((x: wx, baseY: ly - localInset, topY: ly + h, h: h))
             }
 
-            var smoothPts: [(x: CGFloat, baseY: CGFloat, topY: CGFloat)] = []
+            // Insert convex snow-pillow shoulder samples at tapered endpoints for a plush rounded dome silhouette
+            if rawPts.count >= 3 {
+                if rawPts[0].h <= 0.05 && rawPts[1].h > 0.6 {
+                    let p0 = rawPts[0]
+                    let p1 = rawPts[1]
+                    let sx = p0.x + (p1.x - p0.x) * 0.36
+                    let sly = surface.ledgeY(atWorldX: sx)
+                    let sh = p1.h * 0.56
+                    let sInset = baseInset * min(1.0, sh / 2.0)
+                    rawPts.insert((x: sx, baseY: sly - sInset, topY: sly + sh, h: sh), at: 1)
+                }
+                let last = rawPts.count - 1
+                if rawPts[last].h <= 0.05 && rawPts[last - 1].h > 0.6 {
+                    let p0 = rawPts[last - 1]
+                    let p1 = rawPts[last]
+                    let sx = p0.x + (p1.x - p0.x) * 0.64
+                    let sly = surface.ledgeY(atWorldX: sx)
+                    let sh = p0.h * 0.56
+                    let sInset = baseInset * min(1.0, sh / 2.0)
+                    rawPts.insert((x: sx, baseY: sly - sInset, topY: sly + sh, h: sh), at: last)
+                }
+            }
+
+            var smoothPts: [(x: CGFloat, baseY: CGFloat, topY: CGFloat, h: CGFloat)] = []
             smoothPts.reserveCapacity(rawPts.count * 2)
             smoothPts.append(rawPts[0])
             if rawPts.count >= 3 {
@@ -518,8 +563,10 @@ final class MetalSnowView: NSView {
                     let smoothedMidTop = m0Top * 0.25 + p1.topY * 0.5 + m1Top * 0.25
                     let qx = (p0.x + p1.x) * 0.5
                     let qBase = (p0.baseY + p1.baseY) * 0.5
-                    smoothPts.append((x: qx, baseY: qBase, topY: m0Top))
-                    smoothPts.append((x: p1.x, baseY: p1.baseY, topY: smoothedMidTop))
+                    let qH = (p0.h + p1.h) * 0.5
+                    let midH = (p0.h * 0.25 + p1.h * 0.5 + p2.h * 0.25)
+                    smoothPts.append((x: qx, baseY: qBase, topY: m0Top, h: qH))
+                    smoothPts.append((x: p1.x, baseY: p1.baseY, topY: smoothedMidTop, h: midH))
                 }
             }
             smoothPts.append(rawPts[rawPts.count - 1])
@@ -530,16 +577,20 @@ final class MetalSnowView: NSView {
             let rimCol = SIMD4<Float>(1.0, 1.0, 1.0, 0.78 * smoothAlpha)
             let rimEdgeCol = SIMD4<Float>(0.65, 0.78, 0.92, Float(0.14 * maturity) * smoothAlpha)
 
-            // 1. Subtle soft contact shadow strip
+            // 1. Subtle soft contact shadow strip (fades cleanly to zero at tapered endpoints)
             for idx in 0..<(smoothPts.count - 1) {
                 let a = smoothPts[idx]
                 let b = smoothPts[idx + 1]
+                let fa = Float(min(1.0, a.h / 1.5))
+                let fb = Float(min(1.0, b.h / 1.5))
+                let scA = SIMD4<Float>(shadowCol.x, shadowCol.y, shadowCol.z, shadowCol.w * fa)
+                let scB = SIMD4<Float>(shadowCol.x, shadowCol.y, shadowCol.z, shadowCol.w * fb)
                 appendQuad(
-                    p0: SIMD2(Float(a.x), Float(a.baseY - 1.6)),
-                    p1: SIMD2(Float(b.x), Float(b.baseY - 1.6)),
-                    p2: SIMD2(Float(b.x), Float(b.topY - 1.6)),
-                    p3: SIMD2(Float(a.x), Float(a.topY - 1.6)),
-                    c0: shadowCol, c1: shadowCol, c2: shadowCol, c3: shadowCol
+                    p0: SIMD2(Float(a.x), Float(a.baseY - 1.6 * CGFloat(fa))),
+                    p1: SIMD2(Float(b.x), Float(b.baseY - 1.6 * CGFloat(fb))),
+                    p2: SIMD2(Float(b.x), Float(b.topY - 1.6 * CGFloat(fb))),
+                    p3: SIMD2(Float(a.x), Float(a.topY - 1.6 * CGFloat(fa))),
+                    c0: scA, c1: scB, c2: scB, c3: scA
                 )
             }
 
@@ -556,16 +607,22 @@ final class MetalSnowView: NSView {
                 )
             }
 
-            // 3. Soft feathered top rim highlight
-        for idx in 0..<(smoothPts.count - 1) {
+            // 3. Soft feathered top rim highlight (tapers cleanly at endpoints)
+            for idx in 0..<(smoothPts.count - 1) {
                 let a = smoothPts[idx]
                 let b = smoothPts[idx + 1]
+                let fa = Float(min(1.0, a.h / 1.4))
+                let fb = Float(min(1.0, b.h / 1.4))
+                let rA = SIMD4<Float>(rimCol.x, rimCol.y, rimCol.z, rimCol.w * fa)
+                let rB = SIMD4<Float>(rimCol.x, rimCol.y, rimCol.z, rimCol.w * fb)
+                let eA = SIMD4<Float>(rimEdgeCol.x, rimEdgeCol.y, rimEdgeCol.z, rimEdgeCol.w * fa)
+                let eB = SIMD4<Float>(rimEdgeCol.x, rimEdgeCol.y, rimEdgeCol.z, rimEdgeCol.w * fb)
                 appendQuad(
-                    p0: SIMD2(Float(a.x), Float(a.topY - 0.8)),
-                    p1: SIMD2(Float(b.x), Float(b.topY - 0.8)),
-                    p2: SIMD2(Float(b.x), Float(b.topY + 0.9)),
-                    p3: SIMD2(Float(a.x), Float(a.topY + 0.9)),
-                    c0: rimCol, c1: rimCol, c2: rimEdgeCol, c3: rimEdgeCol
+                    p0: SIMD2(Float(a.x), Float(a.topY - 0.8 * CGFloat(fa))),
+                    p1: SIMD2(Float(b.x), Float(b.topY - 0.8 * CGFloat(fb))),
+                    p2: SIMD2(Float(b.x), Float(b.topY + 0.9 * CGFloat(fb))),
+                    p3: SIMD2(Float(a.x), Float(a.topY + 0.9 * CGFloat(fa))),
+                    c0: rA, c1: rB, c2: eB, c3: eA
                 )
             }
         }
@@ -1466,7 +1523,7 @@ final class MetalSnowView: NSView {
             makeSoftFlakeTexture(size: 32, coreStop: 0.50, midAlpha: 0.85)
         ].compactMap { $0 }
 
-        sphereTexture = makeSphereTexture(size: 144)
+        sphereTexture = makeSphereTexture(size: 512)
         glassDropletTexture = makeGlassDropletTexture(size: 64)
         plowBodyTexture = makeSnowplowBodyTexture()
         carrotTexture = makeCarrotTexture()
@@ -1749,9 +1806,12 @@ final class MetalSnowView: NSView {
         let logicalW = ceil(maxR * 4.8 + 28)
         let logicalH = ceil(man.totalHeight + man.headTier.radius * 2.2 + 26)
         let anchorBottomY: CGFloat = 12.0
+        let renderScale = min(2.0, 2048.0 / max(1.0, max(logicalW, logicalH)))
+        let pxW = max(2, Int(ceil(logicalW * renderScale)))
+        let pxH = max(2, Int(ceil(logicalH * renderScale)))
 
-        let tex = makeTextureFromCGContext(widthPx: Int(logicalW * 2), heightPx: Int(logicalH * 2)) { ctx in
-            ctx.scaleBy(x: 2, y: 2)
+        let tex = makeTextureFromCGContext(widthPx: pxW, heightPx: pxH) { ctx in
+            ctx.scaleBy(x: renderScale, y: renderScale)
             ctx.translateBy(x: logicalW * 0.5, y: anchorBottomY)
             drawSnowmanIllustration(man, in: ctx)
         }!

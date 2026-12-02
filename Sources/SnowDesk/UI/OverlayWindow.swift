@@ -262,6 +262,13 @@ final class ScreenOverlayManager: NSObject {
             }
             .store(in: &cancellables)
 
+        preferences.$accumulateOnWindowBottoms
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.dispatchAsyncWindowPoll(force: true)
+            }
+            .store(in: &cancellables)
+
         preferences.$lowPowerThrottling
             .dropFirst()
             .sink { [weak self] _ in
@@ -605,6 +612,7 @@ final class ScreenOverlayManager: NSObject {
         isWindowPollInFlight = true
         let generation = rigGeneration
         let includeWindows = !preferences.behindWindows
+        let includeWindowBottoms = includeWindows && preferences.accumulateOnWindowBottoms
         let mouseAtPollStart = NSEvent.mouseLocation
         let primaryHeight = NSScreen.screens
             .first(where: { abs($0.frame.origin.x) < 0.5 && abs($0.frame.origin.y) < 0.5 })?
@@ -621,7 +629,12 @@ final class ScreenOverlayManager: NSObject {
 
         windowPollQueue.async { [weak self] in
             let snapshots = metricsList.map { metrics in
-                tracker.captureSnapshot(metrics: metrics, includeWindows: includeWindows, includeWidgets: true)
+                tracker.captureSnapshot(
+                    metrics: metrics,
+                    includeWindows: includeWindows,
+                    includeWidgets: true,
+                    includeWindowBottoms: includeWindowBottoms
+                )
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

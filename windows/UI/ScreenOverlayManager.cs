@@ -285,6 +285,7 @@ public sealed class ScreenOverlayManager : IDisposable
     {
         bool anyFullScreen = false;
         bool includeWindows = !_preferences.BehindWindows;
+        bool includeWindowBottoms = includeWindows && _preferences.AccumulateOnWindowBottoms;
 
         foreach (var rig in _rigs)
         {
@@ -292,7 +293,8 @@ public sealed class ScreenOverlayManager : IDisposable
                 rig.Window.TargetScreen,
                 rig.Window.DpiScaleX,
                 rig.Window.DpiScaleY,
-                includeWindows
+                includeWindows,
+                includeWindowBottoms
             );
             rig.BottomTaskbarHeight = snap.BottomTaskbarHeight;
 

@@ -113,7 +113,7 @@ final class SnowWorld {
 
     /// Gives the bottom/Dock a fresh welcoming light dusting right on startup so you can push & roll right away!
     func seedWelcomeDusting() {
-        for (id, surface) in surfaces where !surface.isWindow && !surface.isWidget && !surface.isStageManager {
+        for (id, surface) in surfaces where !surface.isWindow && !surface.isWindowBottom && !surface.isWidget && !surface.isStageManager {
             let count = surface.binCount
             guard count > 6 else { continue }
             for i in 0..<count where surface.visibleMask[i] {
@@ -128,7 +128,7 @@ final class SnowWorld {
 
     // MARK: - Window & Ledge Sync
 
-    /// Applies 120Hz cursor-locked live drag coordinates directly to a moving window surface with zero IPC lag!
+    /// Applies 120Hz cursor-locked live drag coordinates directly to a moving window surface (and its optional bottom sill) with zero IPC lag!
     func applyLiveWindowDrag(surfaceID: SurfaceID, newXMin: CGFloat, newY: CGFloat, dt: CGFloat) {
         guard let surface = surfaces[surfaceID], surface.isWindow else { return }
         let prevX = surface.xMin
@@ -142,6 +142,21 @@ final class SnowWorld {
         }
         for p in shed {
             spawnBurst(x: p.x, y: p.y, vx: p.vx, vy: p.vy, radius: p.size, life: CGFloat.random(in: 2.2...3.4), canDeposit: true)
+        }
+
+        // Move paired window-bottom snow sill in exact 120Hz lockstep!
+        if case .window(let wid) = surfaceID, let bottomSurface = surfaces[.windowBottom(wid)] {
+            let botShed = bottomSurface.applyLiveDragPosition(
+                newXMin: bottomSurface.xMin + dx,
+                newY: bottomSurface.yLeft + dy,
+                dt: dt
+            )
+            if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                applyWindowMotionToEntities(surface: bottomSurface, dx: dx, dy: dy, dt: dt)
+            }
+            for p in botShed {
+                spawnBurst(x: p.x, y: p.y, vx: p.vx, vy: p.vy, radius: p.size, life: CGFloat.random(in: 2.2...3.4), canDeposit: true)
+            }
         }
     }
 
@@ -163,6 +178,8 @@ final class SnowWorld {
                 maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
             } else if ledge.isWidget {
                 maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+            } else if ledge.isWindowBottom {
+                maxDepth = min(22.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
             } else if ledge.isWindow {
                 maxDepth = preferences.maxSnowDepth.maxWindowDepth
             } else {
@@ -170,7 +187,10 @@ final class SnowWorld {
             }
 
             if let existing = surfaces[ledge.id] {
-                let isLocked = (lockedWindowID == ledge.id)
+                var isLocked = (lockedWindowID == ledge.id)
+                if !isLocked, case .windowBottom(let wid) = ledge.id, lockedWindowID == .window(wid) {
+                    isLocked = true
+                }
                 let prevX = existing.xMin
                 let prevY = existing.y
                 let prevWidth = existing.xMax - existing.xMin
@@ -186,7 +206,7 @@ final class SnowWorld {
                     let dy = existing.y - prevY
                     let newWidth = existing.xMax - existing.xMin
                     let isTeleport = hypot(dx, dy) > 260 || abs(newWidth - prevWidth) > 220
-                    if ledge.isWindow && (abs(dx) > 0.01 || abs(dy) > 0.01) {
+                    if (ledge.isWindow || ledge.isWindowBottom) && (abs(dx) > 0.01 || abs(dy) > 0.01) {
                         if isTeleport {
                             detachEntities(from: existing.id)
                         } else {
@@ -205,7 +225,7 @@ final class SnowWorld {
 
         // Handle closed or switched-away windows: let their snow & glass droplets gently fall instead of vanishing abruptly!
         for (id, removedSurface) in surfaces where !activeIDs.contains(id) {
-            if (removedSurface.isWindow || removedSurface.isWidget || removedSurface.isStageManager) && removedSurface.hasVisibleSnow {
+            if (removedSurface.isWindow || removedSurface.isWindowBottom || removedSurface.isWidget || removedSurface.isStageManager) && removedSurface.hasVisibleSnow {
                 let step = max(1, removedSurface.binCount / 22)
                 for i in stride(from: 0, to: removedSurface.binCount, by: step) {
                     let h = removedSurface.heights[i]
@@ -377,7 +397,7 @@ final class SnowWorld {
         updateActiveLightning(dt: dt)
         updateWipeSweep(dt: dt)
 
-        // Relax snowdrift heightfields, slide along tilted Stage Manager cards, and melt if active/raining
+        // Relax snowdrift heightfields, slide along tilted Stage Manager cards & spill off window-bottom ends
         for surface in surfaces.values {
             surface.relax(dt: dt)
             let slopeDrips = surface.stepSlopeSlide(dt: dt)
@@ -391,6 +411,20 @@ final class SnowWorld {
                     life: CGFloat.random(in: 2.0...3.2),
                     canDeposit: true
                 )
+            }
+            if surface.isWindowBottom {
+                let edgeDrips = surface.stepBottomEdgeOverflow(dt: dt, wind: currentWind)
+                for drip in edgeDrips {
+                    spawnBurst(
+                        x: drip.x,
+                        y: drip.y,
+                        vx: drip.vx,
+                        vy: drip.vy,
+                        radius: drip.size,
+                        life: CGFloat.random(in: 2.0...3.2),
+                        canDeposit: true
+                    )
+                }
             }
 
             if preferences.isMelting {
@@ -524,6 +558,7 @@ final class SnowWorld {
                 for id in orderedSurfaceIDs.reversed() {
                     guard let surface = surfaces[id] else { continue }
                     if (surface.isWindow || surface.isWidget) && f.depth < 0.30 { continue }
+                    if surface.isWindowBottom && f.depth < 0.14 { continue }
                     if surface.isStageManager && f.depth < 0.24 { continue }
                     guard f.x >= surface.xMin && f.x <= surface.xMax else { continue }
                     let topY = surface.surfaceTopY(atWorldX: f.x)
@@ -536,17 +571,24 @@ final class SnowWorld {
                         if surface.isWidget && CGFloat.random(in: 0...1) > 0.50 {
                             continue
                         }
+                        // When window-bottom snow is enabled, let a gentle share of flakes drift past top edges down to bottom sills
+                        if surface.isWindow && preferences.accumulateOnWindowBottoms && CGFloat.random(in: 0...1) > 0.78 {
+                            continue
+                        }
                         let maxDepth: CGFloat
                         if surface.isStageManager {
                             maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
                         } else if surface.isWidget {
                             maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+                        } else if surface.isWindowBottom {
+                            maxDepth = min(22.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
                         } else if surface.isWindow {
                             maxDepth = preferences.maxSnowDepth.maxWindowDepth
                         } else {
                             maxDepth = preferences.maxSnowDepth.maxBottomDepth
                         }
-                        let amount = (0.34 + f.radius * 0.14) * accumScale * ((surface.isStageManager || surface.isWidget) ? 1.35 : 1.0)
+                        let mult: CGFloat = (surface.isStageManager || surface.isWidget) ? 1.35 : (surface.isWindowBottom ? 1.18 : 1.0)
+                        let amount = (0.34 + f.radius * 0.14) * accumScale * mult
                         if surface.deposit(atWorldX: f.x, amount: amount, maxDepth: maxDepth) {
                             landed = true
                             break
@@ -750,16 +792,25 @@ final class SnowWorld {
                 // Avoid spawning directly on top of an already-rolling nearby snowball
                 let hasNearbyBall = snowballs.contains { hypot($0.x - pt.x, $0.y - pt.y) < $0.radius + 26 }
                 if !hasNearbyBall {
-                    let initialRadius: CGFloat = isOptionScoopDragging ? 12.5 : 11.0
-                    let spawnX = pt.x + dir * 10
-                    let surfaceY = surface.surfaceTopY(atWorldX: spawnX)
+                    let spawnX = max(surface.xMin + 6, min(surface.xMax - 6, pt.x + dir * 10))
+                    // Absorb ALL snow under the scooped zone so the snowball forms cleanly from the ground up
+                    // with a starting size matching the exact snow volume it gathered!
+                    let absorbedAtSpawn = surface.absorbPath(
+                        fromX: pt.x - dir * 12,
+                        toX: spawnX + dir * 12,
+                        contactHalfWidth: isOptionScoopDragging ? 24.0 : 20.0
+                    )
+                    let gatheredMass = absorbedAtSpawn + cursorSweepMass * 0.65
+                    let baseMinR: CGFloat = isOptionScoopDragging ? 11.5 : 10.5
+                    let initialRadius = max(baseMinR, cbrt(max(0, gatheredMass) * 26.0))
+                    let baseLedgeY = surface.ledgeY(atWorldX: spawnX)
                     let rollVX = max(-300, min(300, cursorVelocity.dx * 0.52))
                     let ball = Snowball(
                         x: spawnX,
-                        y: surfaceY + initialRadius * 0.85,
+                        y: baseLedgeY + initialRadius * 0.90,
                         radius: initialRadius,
                         vx: rollVX,
-                        vy: 35
+                        vy: 18
                     )
                     ball.attachedSurfaceID = surface.id
                     ball.isGrounded = true
@@ -772,8 +823,8 @@ final class SnowWorld {
 
                     for _ in 0..<6 {
                         spawnBurst(
-                            x: spawnX,
-                            y: surfaceY + 4,
+                            x: spawnX + CGFloat.random(in: -initialRadius * 0.5...initialRadius * 0.5),
+                            y: baseLedgeY + initialRadius * 0.5,
                             vx: rollVX * 0.35 + CGFloat.random(in: -55...55),
                             vy: CGFloat.random(in: 30...95),
                             radius: CGFloat.random(in: 2.0...4.2),
@@ -918,23 +969,32 @@ final class SnowWorld {
         switch target {
         case .snowball(let id):
             guard let ball = snowballs.first(where: { $0.id == id }) else { return }
+            let prevX = ball.x
             let targetX = point.x + dragOffset.dx
             let targetY = point.y + dragOffset.dy
-            ball.x = max(ball.radius, min(bounds.width - ball.radius, targetX))
-            ball.y = max(ball.radius, min(bounds.height - ball.radius, targetY))
-            ball.rotation -= dragVelocity.dx * 0.002
+            let clampR = min(ball.radius, bounds.width * 0.48)
+            let clampRY = min(ball.radius, bounds.height * 0.48)
+            ball.x = max(clampR, min(bounds.width - clampR, targetX))
+            ball.y = max(clampRY, min(bounds.height - clampRY, targetY))
+            let dragStep = abs(ball.x - prevX)
+            ball.rotation -= (ball.x - prevX) / max(ball.radius, 6.0)
 
-            // Allow rolling along snow while dragging close to a snow surface!
-            for surface in surfaces.values {
-                guard ball.x >= surface.xMin && ball.x <= surface.xMax else { continue }
-                let topY = surface.surfaceTopY(atWorldX: ball.x)
-                if abs((ball.y - ball.radius) - topY) < 12 && abs(dragVelocity.dx) > 40 {
-                    let scooped = surface.scoop(atWorldX: ball.x, radius: ball.radius * 0.72, strength: 0.24)
-                    if scooped > 0.1 {
-                        ball.grow(byMass: scooped)
-                        if crunchSoundCooldown <= 0 {
-                            audioDelegate?.playSnowCrunch(intensity: 0.45)
-                            crunchSoundCooldown = 0.13
+            // Absorb ALL snow cleanly along the dragged path when rolling across a snow surface
+            if dragStep > 0.25 {
+                let contactR = min(26.0, max(7.0, ball.radius * 0.65))
+                for surface in surfaces.values {
+                    guard ball.x + contactR >= surface.xMin && ball.x - contactR <= surface.xMax else { continue }
+                    let ly = surface.ledgeY(atWorldX: ball.x)
+                    let topY = surface.surfaceTopY(atWorldX: ball.x)
+                    let ballBottom = ball.y - ball.radius
+                    if ballBottom >= ly - 14 && ballBottom <= topY + 14 {
+                        let absorbed = surface.absorbPath(fromX: prevX, toX: ball.x, contactHalfWidth: contactR)
+                        if absorbed > 0.05 {
+                            ball.grow(byMass: absorbed)
+                            if crunchSoundCooldown <= 0 {
+                                audioDelegate?.playSnowCrunch(intensity: 0.45)
+                                crunchSoundCooldown = 0.13
+                            }
                         }
                     }
                 }
@@ -1085,21 +1145,32 @@ final class SnowWorld {
                 ball.vy += gravity * dt * 0.35
             }
 
+            let prevX = ball.x
             let prevBottom = ball.y - ball.radius
             ball.x += ball.vx * dt
             ball.y += ball.vy * dt
 
-            // Screen side bounds bounce
-            if ball.x - ball.radius < 0 {
-                ball.x = ball.radius
-                ball.vx = abs(ball.vx) * 0.52
-                ball.triggerSquash(0.08)
-            } else if ball.x + ball.radius > bounds.width {
-                ball.x = bounds.width - ball.radius
-                ball.vx = -abs(ball.vx) * 0.52
-                ball.triggerSquash(0.08)
+            // Screen side bounds bounce (safe even for giant snowballs wider than half the screen!)
+            if ball.radius < bounds.width * 0.48 {
+                if ball.x - ball.radius < 0 {
+                    ball.x = ball.radius
+                    ball.vx = abs(ball.vx) * 0.52
+                    ball.triggerSquash(0.08)
+                } else if ball.x + ball.radius > bounds.width {
+                    ball.x = bounds.width - ball.radius
+                    ball.vx = -abs(ball.vx) * 0.52
+                    ball.triggerSquash(0.08)
+                }
+            } else {
+                if ball.x < 0 {
+                    ball.x = 0
+                    ball.vx = abs(ball.vx) * 0.52
+                } else if ball.x > bounds.width {
+                    ball.x = bounds.width
+                    ball.vx = -abs(ball.vx) * 0.52
+                }
             }
-            if ball.y + ball.radius > bounds.height {
+            if ball.radius < bounds.height * 0.48 && ball.y + ball.radius > bounds.height {
                 ball.y = bounds.height - ball.radius
                 ball.vy = -abs(ball.vy) * 0.4
             }
@@ -1117,15 +1188,17 @@ final class SnowWorld {
                     continue
                 }
 
-                let topY = surface.surfaceTopY(atWorldX: ball.x)
+                // Roll directly along the solid surface ledge (plowing horizontally through snowdrifts without
+                // climbing on top of them or shrinking them from the top down!)
+                let ledgeY = surface.ledgeY(atWorldX: ball.x)
                 let newBottom = ball.y - ball.radius
 
                 // Land if descending onto surface or staying stuck to current surface
                 let wasOnThisSurface = (ball.attachedSurfaceID == id)
-                if (ball.vy <= 0 && prevBottom >= topY - 12 && newBottom <= topY + 3) ||
-                    (wasOnThisSurface && newBottom <= topY + 8 && ball.vy <= 25) {
-                    if topY > bestSurfaceY {
-                        bestSurfaceY = topY
+                if (ball.vy <= 0 && prevBottom >= ledgeY - 14 && newBottom <= ledgeY + 4) ||
+                    (wasOnThisSurface && newBottom <= ledgeY + 10 && ball.vy <= 25) {
+                    if ledgeY > bestSurfaceY {
+                        bestSurfaceY = ledgeY
                         landedSurface = surface
                     }
                 }
@@ -1135,12 +1208,12 @@ final class SnowWorld {
                 let impactSpeed = abs(ball.vy)
                 let wasAirborne = !ball.isGrounded
 
-                ball.y = bestSurfaceY + ball.radius * 0.88 // cozy slight sink into soft snow
+                ball.y = bestSurfaceY + ball.radius * 0.92
                 ball.attachedSurfaceID = surface.id
                 ball.isGrounded = true
 
                 if wasAirborne && impactSpeed > 180 {
-                    // Bounce gently in snow & kick up landing puff!
+                    // Bounce gently & kick up landing puff!
                     ball.vy = impactSpeed * 0.22
                     ball.vx *= 0.82
                     ball.triggerSquash(min(0.22, impactSpeed / 1400.0))
@@ -1161,42 +1234,32 @@ final class SnowWorld {
                     ball.vy = 0
                 }
 
-                // Slope rolling acceleration (includes BOTH snowdrift slope AND tilted Stage Manager ledges!)
-                let leftTop = surface.surfaceTopY(atWorldX: max(surface.xMin, ball.x - 10))
-                let rightTop = surface.surfaceTopY(atWorldX: min(surface.xMax, ball.x + 10))
-                let slope = (rightTop - leftTop) / 20.0
+                // True ledge slope acceleration (tilted Stage Manager cards roll downhill without snowbanks pushing back!)
+                let leftLedge = surface.ledgeY(atWorldX: max(surface.xMin, ball.x - 10))
+                let rightLedge = surface.ledgeY(atWorldX: min(surface.xMax, ball.x + 10))
+                let slope = (rightLedge - leftLedge) / 20.0
                 ball.vx -= slope * 260.0 * dt
 
                 // Rolling friction
                 ball.vx *= pow(0.22, dt)
                 if abs(ball.vx) < 4 { ball.vx = 0 }
 
-                // Spin rotation & grow by picking up snow as it rolls!
+                // Spin rotation & cleanly absorb all snow directly in the rolled path!
                 let rollDist = abs(ball.vx * dt)
                 ball.rotation -= (ball.vx * dt) / max(ball.radius, 6.0)
 
-                if rollDist > 0.35 && abs(ball.vx) > 22 {
-                    let scooped = surface.scoop(
-                        atWorldX: ball.x,
-                        radius: ball.radius * 0.78,
-                        strength: min(0.32, rollDist * 0.045)
+                if rollDist > 0.25 && abs(ball.vx) > 14 {
+                    let contactR = min(26.0, max(7.0, ball.radius * 0.65))
+                    let absorbed = surface.absorbPath(
+                        fromX: prevX,
+                        toX: ball.x,
+                        contactHalfWidth: contactR
                     )
-                    if scooped > 0.08 {
-                        ball.grow(byMass: scooped)
+                    if absorbed > 0.05 {
+                        ball.grow(byMass: absorbed)
                         if crunchSoundCooldown <= 0 && abs(ball.vx) > 55 {
                             audioDelegate?.playSnowCrunch(intensity: Float(min(0.75, abs(ball.vx) / 360.0)))
                             crunchSoundCooldown = 0.16
-                        }
-                        if CGFloat.random(in: 0...1) < 0.38 {
-                            spawnBurst(
-                                x: ball.x - (ball.vx > 0 ? ball.radius * 0.6 : -ball.radius * 0.6),
-                                y: bestSurfaceY + 2,
-                                vx: -ball.vx * 0.18 + CGFloat.random(in: -25...25),
-                                vy: CGFloat.random(in: 18...55),
-                                radius: CGFloat.random(in: 1.8...3.5),
-                                life: CGFloat.random(in: 0.3...0.65),
-                                canDeposit: false
-                            )
                         }
                     }
                 }
@@ -1854,6 +1917,7 @@ final class SnowWorld {
             var hit = false
             for id in orderedSurfaceIDs.reversed() {
                 guard let surface = surfaces[id] else { continue }
+                if surface.isWindowBottom { continue }
                 if (surface.isWindow || surface.isWidget) && drop.depth < 0.34 { continue }
                 if surface.isStageManager && drop.depth < 0.38 { continue }
                 guard drop.x >= surface.xMin && drop.x <= surface.xMax else { continue }
@@ -2367,6 +2431,8 @@ final class SnowWorld {
                             maxDepth = min(16.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
                         } else if surface.isWidget {
                             maxDepth = min(13.0, preferences.maxSnowDepth.maxWindowDepth * 0.58)
+                        } else if surface.isWindowBottom {
+                            maxDepth = min(22.0, preferences.maxSnowDepth.maxWindowDepth * 0.68)
                         } else if surface.isWindow {
                             maxDepth = preferences.maxSnowDepth.maxWindowDepth
                         } else {

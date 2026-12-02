@@ -35,12 +35,11 @@ final class Snowball: Identifiable {
     var mergeCooldown: CGFloat = 0.25
 
     static let minRadius: CGFloat = 9.0
-    static let maxRadius: CGFloat = 35.0
 
     init(x: CGFloat, y: CGFloat, radius: CGFloat, vx: CGFloat = 0, vy: CGFloat = 0) {
         self.x = x
         self.y = y
-        self.radius = max(Self.minRadius, min(Self.maxRadius, radius))
+        self.radius = max(Self.minRadius, radius)
         self.vx = vx
         self.vy = vy
         self.speckles = (0..<5).map { idx in
@@ -61,12 +60,12 @@ final class Snowball: Identifiable {
     }
 
     func grow(byMass mass: CGFloat) {
-        guard mass > 0 && radius < Self.maxRadius else { return }
-        // Area growth proportional to snow mass picked up (feels natural as bigger balls need more snow)
-        let currentArea = CGFloat.pi * radius * radius
-        let newArea = currentArea + mass * 16.5
-        let newR = sqrt(newArea / CGFloat.pi)
-        radius = min(Self.maxRadius, newR)
+        guard mass > 0 else { return }
+        // Realistic 3D sphere volume conservation (V ∝ r^3) with no upper size limit:
+        // Calibrated for 100% path snow absorption so snowballs grow strictly in proportion to cleared snow!
+        let currentVol = radius * radius * radius
+        let newVol = currentVol + mass * 26.0
+        radius = cbrt(newVol)
     }
 
     func triggerSquash(_ amount: CGFloat) {

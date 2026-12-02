@@ -121,6 +121,10 @@ final class SnowPreferences: ObservableObject {
         didSet { defaults.set(behindWindows, forKey: "behindWindows") }
     }
 
+    @Published var accumulateOnWindowBottoms: Bool {
+        didSet { defaults.set(accumulateOnWindowBottoms, forKey: "accumulateOnWindowBottoms") }
+    }
+
     @Published var intensity: SnowIntensity {
         didSet { defaults.set(intensity.rawValue, forKey: "intensity") }
     }
@@ -164,6 +168,7 @@ final class SnowPreferences: ObservableObject {
         }
         self.lightningEnabled = defaults.object(forKey: "lightningEnabled") as? Bool ?? true
         self.behindWindows = defaults.object(forKey: "behindWindows") as? Bool ?? false
+        self.accumulateOnWindowBottoms = defaults.object(forKey: "accumulateOnWindowBottoms") as? Bool ?? true
         if let raw = defaults.string(forKey: "intensity"), let parsed = SnowIntensity(rawValue: raw) {
             self.intensity = parsed
         } else {

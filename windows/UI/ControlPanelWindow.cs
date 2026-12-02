@@ -43,6 +43,7 @@ public sealed class ControlPanelWindow : Window
 
     private readonly CheckBox _soundCheck;
     private readonly Slider _volumeSlider;
+    private readonly CheckBox _windowBottomSnowCheck;
     private readonly CheckBox _autoPauseFsCheck;
     private readonly CheckBox _lowPowerCheck;
     private readonly TextBlock _tipsText;
@@ -337,6 +338,20 @@ public sealed class ControlPanelWindow : Window
         soundRow.Children.Add(_volumeSlider);
         stack.Children.Add(soundRow);
 
+        _windowBottomSnowCheck = new CheckBox
+        {
+            Content = "창 아래 테두리에도 눈 쌓기",
+            Foreground = textPrimary,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 2, 0, 4),
+            ToolTip = "열린 창 하단 테두리에도 눈이 쌓이고 양 끝에서 자연스럽게 흘러내립니다"
+        };
+        _windowBottomSnowCheck.Click += (_, _) =>
+        {
+            if (!_isSyncing) _preferences.AccumulateOnWindowBottoms = _windowBottomSnowCheck.IsChecked == true;
+        };
+        stack.Children.Add(_windowBottomSnowCheck);
+
         _autoPauseFsCheck = new CheckBox
         {
             Content = "전체화면 앱 실행 시 자동 절전",
@@ -477,6 +492,10 @@ public sealed class ControlPanelWindow : Window
             _soundCheck.IsChecked = _preferences.SoundEnabled;
             _volumeSlider.Value = _preferences.SoundVolume;
             _volumeSlider.IsEnabled = _preferences.SoundEnabled;
+            _windowBottomSnowCheck.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
+            _windowBottomSnowCheck.IsChecked = _preferences.AccumulateOnWindowBottoms;
+            _windowBottomSnowCheck.IsEnabled = !_preferences.BehindWindows;
+            _windowBottomSnowCheck.Opacity = _preferences.BehindWindows ? 0.5 : 1.0;
             _autoPauseFsCheck.IsChecked = _preferences.AutoPauseFullScreen;
             _lowPowerCheck.IsChecked = _preferences.LowPowerThrottling;
 

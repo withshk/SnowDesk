@@ -304,6 +304,14 @@ struct ControlPopoverView: View {
                     .disabled(!preferences.soundEnabled)
             }
 
+            if !isRain {
+                Toggle("창 아래 테두리에도 눈 쌓기", isOn: $preferences.accumulateOnWindowBottoms)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.checkbox)
+                    .disabled(preferences.behindWindows)
+                    .help("열린 창 하단 테두리에도 눈이 쌓이고 양 끝에서 자연스럽게 흘러내립니다")
+            }
+
             Toggle("전체화면 앱 실행 시 자동 절전", isOn: $preferences.autoPauseFullScreen)
                 .font(.system(size: 11.5))
                 .toggleStyle(.checkbox)

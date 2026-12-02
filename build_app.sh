@@ -59,7 +59,7 @@ cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 cp "${BUILD_DIR}/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 
-VERSION="${SNOWDESK_VERSION:-1.0.0}"
+VERSION="${SNOWDESK_VERSION:-1.0.1}"
 
 cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>

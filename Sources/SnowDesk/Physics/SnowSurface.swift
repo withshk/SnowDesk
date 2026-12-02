@@ -9,6 +9,7 @@ final class SnowSurface {
 
     let id: SurfaceID
     let isWindow: Bool
+    let isWindowBottom: Bool
     let isWidget: Bool
     let isStageManager: Bool
 
@@ -40,6 +41,8 @@ final class SnowSurface {
     private var spillAccumLeft: CGFloat = 0
     private var spillAccumRight: CGFloat = 0
     private var slopeSpillAccum: CGFloat = 0
+    private var bottomEdgeSpillLeft: CGFloat = 0
+    private var bottomEdgeSpillRight: CGFloat = 0
 
     /// Rendered smoothed snow height in each bin (eases softly toward `targetHeights`)
     var heights: [CGFloat]
@@ -56,6 +59,7 @@ final class SnowSurface {
     init(ledge: TrackedLedge) {
         self.id = ledge.id
         self.isWindow = ledge.isWindow
+        self.isWindowBottom = ledge.isWindowBottom
         self.isWidget = ledge.isWidget
         self.isStageManager = ledge.isStageManager
         self.xMin = ledge.xMin
@@ -135,7 +139,7 @@ final class SnowSurface {
         let dy = ledge.y - self.y
 
         // Detect Stage Manager / Space teleport jumps: gently shed snow from OLD position
-        let isTeleportJump = isWindow && (hypot(dx, dy) > 260 || abs(newWidth - oldWidth) > 220)
+        let isTeleportJump = (isWindow || isWindowBottom) && (hypot(dx, dy) > 260 || abs(newWidth - oldWidth) > 220)
         if isTeleportJump {
             var released: [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] = []
             let step = max(1, heights.count / 24)
@@ -234,20 +238,20 @@ final class SnowSurface {
         self.vy += (newVy - self.vy) * velAlpha
 
         var shedParticles: [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] = []
-        guard isWindow && heights.count >= 4 else { return shedParticles }
+        guard (isWindow || isWindowBottom) && heights.count >= 4 else { return shedParticles }
 
-        let staticGripSpeed: CGFloat = 28.0
+        let staticGripSpeed: CGFloat = 18.0
         let absSmoothVx = abs(self.vx)
 
         if absSmoothVx > staticGripSpeed {
             let excessSign: CGFloat = self.vx >= 0 ? 1.0 : -1.0
-            let targetSlip = -excessSign * (absSmoothVx - staticGripSpeed) * 0.72
-            snowSlipVel += (targetSlip - snowSlipVel) * min(1.0, safeDt * 14.0)
+            let targetSlip = -excessSign * (absSmoothVx - staticGripSpeed) * 0.86
+            snowSlipVel += (targetSlip - snowSlipVel) * min(1.0, safeDt * 16.0)
         } else {
-            if abs(self.ax) > 1400 {
-                snowSlipVel -= self.ax * safeDt * 0.14
+            if abs(self.ax) > 1100 {
+                snowSlipVel -= self.ax * safeDt * 0.16
             }
-            snowSlipVel *= pow(0.015, safeDt)
+            snowSlipVel *= pow(0.025, safeDt)
             if abs(snowSlipVel) < 4.0 { snowSlipVel = 0 }
         }
         snowSlipVel = max(-1400, min(1400, snowSlipVel))
@@ -287,8 +291,8 @@ final class SnowSurface {
         }
 
         // Downward drag pulls window out from under snow
-        if self.vy < -115 {
-            let liftRatio = min(0.36, (abs(self.vy) - 115) / 950.0) * min(1.0, safeDt * 60.0)
+        if self.vy < -85 {
+            let liftRatio = min(0.38, (abs(self.vy) - 85) / 820.0) * min(1.0, safeDt * 60.0)
             let step = max(1, heights.count / 26)
             for i in stride(from: 0, to: heights.count, by: step) {
                 let h = heights[i]
@@ -506,6 +510,26 @@ final class SnowSurface {
             spilled = carry
         }
 
+        // Smoothly roll downhill snow off the very edge instead of stacking a vertical wall at the last bin
+        if n >= 4 {
+            let downEdge = s < 0 ? (n - 1) : 0
+            let downShoulder = s < 0 ? (n - 2) : 1
+            let downInner = s < 0 ? (n - 3) : 2
+
+            if heights[downEdge] > 0 {
+                spilled += heights[downEdge]
+                heights[downEdge] = 0
+                targetHeights[downEdge] = 0
+            }
+            let shoulderCap = heights[downInner] * 0.58
+            if heights[downShoulder] > shoulderCap {
+                let overflow = (heights[downShoulder] - shoulderCap) * min(1.0, dt * 8.0)
+                heights[downShoulder] -= overflow
+                targetHeights[downShoulder] = min(targetHeights[downShoulder], heights[downShoulder])
+                spilled += overflow
+            }
+        }
+
         guard spilled > 0 else { return [] }
         slopeSpillAccum += spilled
 
@@ -531,6 +555,89 @@ final class SnowSurface {
         return drips
     }
 
+    /// Gently creeps accumulated snow near BOTH left & right rounded corners of a window's bottom sill
+    /// outward and spills cascading snow clumps off the ends!
+    func stepBottomEdgeOverflow(dt: CGFloat, wind: CGFloat) -> [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] {
+        guard isWindowBottom, heights.count >= 8, hasVisibleSnow else { return [] }
+        let n = heights.count
+        let edgeZone = min(7, n / 3)
+        let holdDepth: CGFloat = 1.9
+        let baseFlow = min(0.55, dt * 2.15)
+        let leftWindBoost = 1.0 + max(0, -wind) * 0.75
+        let rightWindBoost = 1.0 + max(0, wind) * 0.75
+
+        // Left end creep (bins edgeZone ... 1 -> spills off left corner!)
+        if visibleMask[1] {
+            var carry: CGFloat = 0
+            for i in stride(from: edgeZone, through: 1, by: -1) {
+                let h = heights[i]
+                let excess = max(0, h - holdDepth)
+                let creep = (excess + min(h, holdDepth) * 0.16) * baseFlow * leftWindBoost
+                let moved = min(h, creep)
+                heights[i] = max(0, h - moved) + carry
+                targetHeights[i] = max(0, targetHeights[i] - moved * 0.92) + carry
+                carry = moved
+            }
+            if heights[0] > 0 {
+                carry += heights[0]
+                heights[0] = 0
+                targetHeights[0] = 0
+            }
+            bottomEdgeSpillLeft = min(10.0, bottomEdgeSpillLeft + carry)
+        }
+
+        // Right end creep (bins (n - 1 - edgeZone) ... (n - 2) -> spills off right corner!)
+        if visibleMask[n - 2] {
+            var carry: CGFloat = 0
+            for i in (n - 1 - edgeZone)...(n - 2) {
+                let h = heights[i]
+                let excess = max(0, h - holdDepth)
+                let creep = (excess + min(h, holdDepth) * 0.16) * baseFlow * rightWindBoost
+                let moved = min(h, creep)
+                heights[i] = max(0, h - moved) + carry
+                targetHeights[i] = max(0, targetHeights[i] - moved * 0.92) + carry
+                carry = moved
+            }
+            if heights[n - 1] > 0 {
+                carry += heights[n - 1]
+                heights[n - 1] = 0
+                targetHeights[n - 1] = 0
+            }
+            bottomEdgeSpillRight = min(10.0, bottomEdgeSpillRight + carry)
+        }
+
+        var drips: [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] = []
+        let unitMass: CGFloat = 0.52
+
+        var emittedL = 0
+        while bottomEdgeSpillLeft >= unitMass && emittedL < 3 {
+            bottomEdgeSpillLeft -= unitMass
+            emittedL += 1
+            drips.append((
+                x: xMin - CGFloat.random(in: 0.5...5.5),
+                y: yLeft + CGFloat.random(in: -0.5...3.5),
+                vx: -CGFloat.random(in: 12...36) + wind * 18.0,
+                vy: CGFloat.random(in: -14...10),
+                size: CGFloat.random(in: 2.0...4.0)
+            ))
+        }
+
+        var emittedR = 0
+        while bottomEdgeSpillRight >= unitMass && emittedR < 3 {
+            bottomEdgeSpillRight -= unitMass
+            emittedR += 1
+            drips.append((
+                x: xMax + CGFloat.random(in: 0.5...5.5),
+                y: yRight + CGFloat.random(in: -0.5...3.5),
+                vx: CGFloat.random(in: 12...36) + wind * 18.0,
+                vy: CGFloat.random(in: -14...10),
+                size: CGFloat.random(in: 2.0...4.0)
+            ))
+        }
+
+        return drips
+    }
+
     /// Deposits snow into `targetHeights` using a WIDE, silky 11-bin bell-curve kernel
     /// so snow grows softly and organically instead of popping up in stiff bumps!
     func deposit(atWorldX x: CGFloat, amount: CGFloat, maxDepth: CGFloat) -> Bool {
@@ -550,8 +657,9 @@ final class SnowSurface {
             guard idx >= 0 && idx < targetHeights.count && visibleMask[idx] else { continue }
             let cap = effectiveCap * organicBias[idx]
             let edgeDist = min(idx, targetHeights.count - 1 - idx)
-            let edgeFactor: CGFloat = (isWindow || isWidget || isStageManager || id == .dock)
-                ? min(1.0, CGFloat(edgeDist + 1) / 6.0)
+            let isBoundedLedge = isWindow || isWindowBottom || isWidget || isStageManager || id == .dock
+            let edgeFactor: CGFloat = isBoundedLedge
+                ? (edgeDist == 0 ? 0.0 : sin(min(1.0, CGFloat(edgeDist) / 5.0) * .pi * 0.5))
                 : 1.0
             let localCap = cap * edgeFactor
 
@@ -586,6 +694,35 @@ final class SnowSurface {
             }
         }
         return scooped
+    }
+
+    /// Cleanly absorbs 100% of all snow horizontally along a snowball's rolled path [fromX, toX]
+    /// with no artificial top-down shrinking animation ahead of the ball.
+    func absorbPath(fromX: CGFloat, toX: CGFloat, contactHalfWidth: CGFloat) -> CGFloat {
+        let lo = min(fromX, toX)
+        let hi = max(fromX, toX)
+        let halfW = max(4.0, contactHalfWidth * 0.55)
+        let coreMin = lo - halfW
+        let coreMax = hi + halfW
+        guard coreMax >= xMin && coreMin <= xMax else { return 0 }
+
+        let startBin = max(0, Int(floor((coreMin - xMin) / Self.binWidth)))
+        let endBin = min(heights.count - 1, Int(ceil((coreMax - xMin) / Self.binWidth)))
+        guard startBin <= endBin else { return 0 }
+
+        var absorbed: CGFloat = 0
+        for i in startBin...endBin {
+            let h = heights[i]
+            let th = targetHeights[i]
+            guard h > 0.01 || th > 0.01 else { continue }
+            let bx = worldX(forBin: i)
+            if bx >= coreMin && bx <= coreMax {
+                absorbed += max(h, th * 0.85)
+                heights[i] = 0
+                targetHeights[i] = 0
+            }
+        }
+        return absorbed
     }
 
     /// Pushes snow laterally when the cursor sweeps across a snowdrift
@@ -710,12 +847,27 @@ final class SnowSurface {
             }
         }
 
-        // Soft edge rounding when stationary
-        if (isWindow || isWidget || id == .dock) && abs(snowSlipVel) < 12 && abs(slope) < 0.03 {
-            heights[0] *= 0.90
-            heights[n - 1] *= 0.90
-            targetHeights[0] *= 0.90
-            targetHeights[n - 1] *= 0.90
+        // Soft pillow edge rounding when stationary (NEVER wipe edge bins while a window is sliding,
+        // otherwise advectLeft/advectRight cannot spill trailing-edge snow when dragging windows!)
+        if (isWindow || isWindowBottom || isWidget || isStageManager || id == .dock) && abs(snowSlipVel) < 8 && abs(vx) < 20 {
+            let edgeDecay = pow(0.28, dt)
+            heights[0] *= edgeDecay
+            heights[n - 1] *= edgeDecay
+            targetHeights[0] *= edgeDecay
+            targetHeights[n - 1] *= edgeDecay
+            if n >= 5 {
+                let edgeEase = min(1.0, dt * 8.0)
+                let leftCap = heights[2] * 0.62
+                if heights[1] > leftCap {
+                    heights[1] += (leftCap - heights[1]) * edgeEase
+                    targetHeights[1] = min(targetHeights[1], heights[1])
+                }
+                let rightCap = heights[n - 3] * 0.62
+                if heights[n - 2] > rightCap {
+                    heights[n - 2] += (rightCap - heights[n - 2]) * edgeEase
+                    targetHeights[n - 2] = min(targetHeights[n - 2], heights[n - 2])
+                }
+            }
         }
     }
 

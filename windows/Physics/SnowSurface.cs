@@ -16,6 +16,7 @@ public sealed class SnowSurface
 
     public SurfaceID Id { get; }
     public bool IsWindow { get; }
+    public bool IsWindowBottom { get; }
 
     public double XMin { get; private set; }
     public double XMax { get; private set; }
@@ -33,6 +34,8 @@ public sealed class SnowSurface
     public double Wetness { get; set; }
     private double _spillAccumLeft;
     private double _spillAccumRight;
+    private double _bottomEdgeSpillLeft;
+    private double _bottomEdgeSpillRight;
 
     public double[] Heights { get; private set; }
     public double[] TargetHeights { get; private set; }
@@ -45,6 +48,7 @@ public sealed class SnowSurface
     {
         Id = ledge.Id;
         IsWindow = ledge.IsWindow;
+        IsWindowBottom = ledge.IsWindowBottom;
         XMin = ledge.XMin;
         XMax = ledge.XMax;
         Y = ledge.Y;
@@ -142,28 +146,28 @@ public sealed class SnowSurface
         }
 
         // Inertial sliding & trailing-edge cascade when dragging a window
-        if (IsWindow && Heights.Length >= 4)
+        if ((IsWindow || IsWindowBottom) && Heights.Length >= 4)
         {
-            const double staticGripSpeed = 28.0;
+            const double staticGripSpeed = 18.0;
             double absNewVx = Math.Abs(newVx);
 
             if (absNewVx > staticGripSpeed)
             {
                 double sign = newVx >= 0 ? 1.0 : -1.0;
-                double targetSlip = -sign * (absNewVx - staticGripSpeed) * 0.72;
-                SnowSlipVel += (targetSlip - SnowSlipVel) * Math.Min(1.0, safeDt * 14.0);
+                double targetSlip = -sign * (absNewVx - staticGripSpeed) * 0.86;
+                SnowSlipVel += (targetSlip - SnowSlipVel) * Math.Min(1.0, safeDt * 16.0);
             }
             else
             {
-                if (Math.Abs(instAx) > 1200)
-                    SnowSlipVel -= instAx * safeDt * 0.18;
-                SnowSlipVel *= Math.Pow(0.015, safeDt);
+                if (Math.Abs(instAx) > 1100)
+                    SnowSlipVel -= instAx * safeDt * 0.16;
+                SnowSlipVel *= Math.Pow(0.025, safeDt);
                 if (Math.Abs(SnowSlipVel) < 4.0) SnowSlipVel = 0;
             }
             SnowSlipVel = Math.Clamp(SnowSlipVel, -1400, 1400);
 
             double shiftPt = SnowSlipVel * safeDt;
-            if (Math.Abs(shiftPt) > 0.08)
+            if (Math.Abs(shiftPt) > 0.04)
             {
                 double shiftBins = shiftPt / BinWidth;
                 int n = Heights.Length;
@@ -186,9 +190,9 @@ public sealed class SnowSurface
                 }
             }
 
-            if (newVy < -110)
+            if (newVy < -85)
             {
-                double liftRatio = Math.Min(0.42, (Math.Abs(newVy) - 110) / 850.0);
+                double liftRatio = Math.Min(0.42, (Math.Abs(newVy) - 85) / 800.0);
                 int step = Math.Max(1, Heights.Length / 26);
                 for (int i = 0; i < Heights.Length; i += step)
                 {
@@ -400,7 +404,10 @@ public sealed class SnowSurface
 
             double cap = effectiveCap * _organicBias[idx];
             int edgeDist = Math.Min(idx, TargetHeights.Length - 1 - idx);
-            double edgeFactor = IsWindow ? Math.Min(1.0, (edgeDist + 1) / 6.0) : 1.0;
+            bool isBounded = IsWindow || IsWindowBottom;
+            double edgeFactor = isBounded
+                ? (edgeDist == 0 ? 0.0 : Math.Sin(Math.Min(1.0, edgeDist / 5.0) * Math.PI * 0.5))
+                : 1.0;
             double localCap = cap * edgeFactor;
 
             double next = Math.Min(localCap, TargetHeights[idx] + amount * kernel[offset + half]);
@@ -436,6 +443,36 @@ public sealed class SnowSurface
             }
         }
         return scooped;
+    }
+
+    public double AbsorbPath(double fromX, double toX, double contactHalfWidth)
+    {
+        double lo = Math.Min(fromX, toX);
+        double hi = Math.Max(fromX, toX);
+        double halfW = Math.Max(4.0, contactHalfWidth * 0.55);
+        double coreMin = lo - halfW;
+        double coreMax = hi + halfW;
+        if (coreMax < XMin || coreMin > XMax) return 0;
+
+        int startBin = Math.Max(0, (int)Math.Floor((coreMin - XMin) / BinWidth));
+        int endBin = Math.Min(Heights.Length - 1, (int)Math.Ceiling((coreMax - XMin) / BinWidth));
+        if (startBin > endBin) return 0;
+
+        double absorbed = 0;
+        for (int i = startBin; i <= endBin; i++)
+        {
+            double h = Heights[i];
+            double th = TargetHeights[i];
+            if (h <= 0.01 && th <= 0.01) continue;
+            double bx = WorldX(i);
+            if (bx >= coreMin && bx <= coreMax)
+            {
+                absorbed += Math.Max(h, th * 0.85);
+                Heights[i] = 0;
+                TargetHeights[i] = 0;
+            }
+        }
+        return absorbed;
     }
 
     public (double SweptMass, List<ShedSnowParticle> Spray) PushSnow(
@@ -563,13 +600,118 @@ public sealed class SnowSurface
             }
         }
 
-        if (IsWindow && Math.Abs(SnowSlipVel) < 12)
+        if ((IsWindow || IsWindowBottom) && Math.Abs(SnowSlipVel) < 8 && Math.Abs(Vx) < 20)
         {
-            Heights[0] *= 0.90;
-            Heights[n - 1] *= 0.90;
-            TargetHeights[0] *= 0.90;
-            TargetHeights[n - 1] *= 0.90;
+            double edgeDecay = Math.Pow(0.28, dt);
+            Heights[0] *= edgeDecay;
+            Heights[n - 1] *= edgeDecay;
+            TargetHeights[0] *= edgeDecay;
+            TargetHeights[n - 1] *= edgeDecay;
+            if (n >= 5)
+            {
+                double edgeEase = Math.Min(1.0, dt * 8.0);
+                double leftCap = Heights[2] * 0.62;
+                if (Heights[1] > leftCap)
+                {
+                    Heights[1] += (leftCap - Heights[1]) * edgeEase;
+                    TargetHeights[1] = Math.Min(TargetHeights[1], Heights[1]);
+                }
+                double rightCap = Heights[n - 3] * 0.62;
+                if (Heights[n - 2] > rightCap)
+                {
+                    Heights[n - 2] += (rightCap - Heights[n - 2]) * edgeEase;
+                    TargetHeights[n - 2] = Math.Min(TargetHeights[n - 2], Heights[n - 2]);
+                }
+            }
         }
+    }
+
+    public List<ShedSnowParticle> StepBottomEdgeOverflow(double dt, double wind, Random rng)
+    {
+        var drips = new List<ShedSnowParticle>();
+        if (!IsWindowBottom || Heights.Length < 8 || !HasVisibleSnow) return drips;
+
+        int n = Heights.Length;
+        int edgeZone = Math.Min(7, n / 3);
+        const double holdDepth = 1.9;
+        double baseFlow = Math.Min(0.55, dt * 2.15);
+        double leftWindBoost = 1.0 + Math.Max(0, -wind) * 0.75;
+        double rightWindBoost = 1.0 + Math.Max(0, wind) * 0.75;
+
+        if (VisibleMask[1])
+        {
+            double carry = 0;
+            for (int i = edgeZone; i >= 1; i--)
+            {
+                double h = Heights[i];
+                double excess = Math.Max(0, h - holdDepth);
+                double creep = (excess + Math.Min(h, holdDepth) * 0.16) * baseFlow * leftWindBoost;
+                double moved = Math.Min(h, creep);
+                Heights[i] = Math.Max(0, h - moved) + carry;
+                TargetHeights[i] = Math.Max(0, TargetHeights[i] - moved * 0.92) + carry;
+                carry = moved;
+            }
+            if (Heights[0] > 0)
+            {
+                carry += Heights[0];
+                Heights[0] = 0;
+                TargetHeights[0] = 0;
+            }
+            _bottomEdgeSpillLeft = Math.Min(10.0, _bottomEdgeSpillLeft + carry);
+        }
+
+        if (VisibleMask[n - 2])
+        {
+            double carry = 0;
+            for (int i = n - 1 - edgeZone; i <= n - 2; i++)
+            {
+                double h = Heights[i];
+                double excess = Math.Max(0, h - holdDepth);
+                double creep = (excess + Math.Min(h, holdDepth) * 0.16) * baseFlow * rightWindBoost;
+                double moved = Math.Min(h, creep);
+                Heights[i] = Math.Max(0, h - moved) + carry;
+                TargetHeights[i] = Math.Max(0, TargetHeights[i] - moved * 0.92) + carry;
+                carry = moved;
+            }
+            if (Heights[n - 1] > 0)
+            {
+                carry += Heights[n - 1];
+                Heights[n - 1] = 0;
+                TargetHeights[n - 1] = 0;
+            }
+            _bottomEdgeSpillRight = Math.Min(10.0, _bottomEdgeSpillRight + carry);
+        }
+
+        const double unitMass = 0.52;
+        int emittedL = 0;
+        while (_bottomEdgeSpillLeft >= unitMass && emittedL < 3)
+        {
+            _bottomEdgeSpillLeft -= unitMass;
+            emittedL++;
+            drips.Add(new ShedSnowParticle(
+                XMin - (0.5 + rng.NextDouble() * 5.0),
+                Y + (rng.NextDouble() * 4.0 - 0.5),
+                -(12.0 + rng.NextDouble() * 24.0) + wind * 18.0,
+                rng.NextDouble() * 24.0 - 14.0,
+                2.0 + rng.NextDouble() * 2.0
+            ));
+        }
+
+        int emittedR = 0;
+        while (_bottomEdgeSpillRight >= unitMass && emittedR < 3)
+        {
+            _bottomEdgeSpillRight -= unitMass;
+            emittedR++;
+            drips.Add(new ShedSnowParticle(
+                XMax + (0.5 + rng.NextDouble() * 5.0),
+                Y + (rng.NextDouble() * 4.0 - 0.5),
+                (12.0 + rng.NextDouble() * 24.0) + wind * 18.0,
+                rng.NextDouble() * 24.0 - 14.0,
+                2.0 + rng.NextDouble() * 2.0
+            ));
+        }
+
+        return drips;
     }
 
     public void Melt(double rate, double dt)

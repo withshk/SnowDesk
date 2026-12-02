@@ -11,13 +11,15 @@ public readonly record struct SurfaceID(SurfaceKind Kind, long Handle)
     public static SurfaceID ScreenBottom => new(SurfaceKind.ScreenBottom, 0);
     public static SurfaceID Taskbar => new(SurfaceKind.Taskbar, 0);
     public static SurfaceID Window(IntPtr hwnd) => new(SurfaceKind.Window, hwnd.ToInt64());
+    public static SurfaceID WindowBottom(IntPtr hwnd) => new(SurfaceKind.WindowBottom, hwnd.ToInt64());
 }
 
 public enum SurfaceKind
 {
     ScreenBottom,
     Taskbar,
-    Window
+    Window,
+    WindowBottom
 }
 
 public sealed class TrackedLedge
@@ -30,6 +32,7 @@ public sealed class TrackedLedge
     public Rect Rect { get; }
     public List<(double Start, double End)> VisibleSpans { get; }
     public bool IsWindow { get; }
+    public bool IsWindowBottom { get; }
     public double TopClearance { get; }
     public List<Rect> VisibleGlassRects { get; }
 
@@ -42,7 +45,8 @@ public sealed class TrackedLedge
         List<(double Start, double End)> visibleSpans,
         bool isWindow,
         double topClearance,
-        List<Rect>? visibleGlassRects = null)
+        List<Rect>? visibleGlassRects = null,
+        bool isWindowBottom = false)
     {
         Id = id;
         XMin = xMin;
@@ -51,6 +55,7 @@ public sealed class TrackedLedge
         Rect = rect;
         VisibleSpans = visibleSpans;
         IsWindow = isWindow;
+        IsWindowBottom = isWindowBottom;
         TopClearance = topClearance;
         VisibleGlassRects = visibleGlassRects ?? new List<Rect>();
     }
@@ -101,7 +106,8 @@ public sealed class Win32WindowTracker
         Screen screen,
         double dpiScaleX,
         double dpiScaleY,
-        bool includeWindows)
+        bool includeWindows,
+        bool includeWindowBottoms = true)
     {
         var bounds = screen.Bounds;
         var working = screen.WorkingArea;
@@ -238,7 +244,7 @@ public sealed class Win32WindowTracker
                     if (visibleW >= 32)
                     {
                         double rawClearance = ceilingY - topY;
-                        double effectiveY = rawClearance < 6 ? Math.Min(topY - 5, ceilingY - 8) : topY - 1;
+                        double effectiveY = rawClearance < 6 ? Math.Min(topY - 3, ceilingY - 8) : topY + 0.5;
                         double effectiveClearance = Math.Max(14, rawClearance);
 
                         // Compute exact unoccluded glass rects (in Y-up screen-local DIPs) for rain droplets & glass reflections
@@ -263,6 +269,43 @@ public sealed class Win32WindowTracker
                             visibleGlassRects: glassRects
                         ));
                         added++;
+                    }
+                }
+
+                // Optional bottom-edge snow sill for normal windows
+                double botY = r.Y;
+                double minBotY = Math.Max(14.0, bottomTaskbarDip + 6.0);
+                if (includeWindowBottoms && xMax - xMin >= 70 && r.Height >= 80 && botY >= minBotY && botY <= ceilingY - 36)
+                {
+                    var botSpans = new List<(double, double)> { (xMin, xMax) };
+                    foreach (var front in occluders)
+                    {
+                        double frontMinY = front.Y;
+                        double frontMaxY = front.Y + front.Height;
+                        if (frontMinY <= botY + 12 && frontMaxY >= botY - 4)
+                        {
+                            botSpans = SubtractInterval(botSpans, front.X - 2, front.X + front.Width + 2);
+                            if (botSpans.Count == 0) break;
+                        }
+                    }
+                    double visibleBotW = 0;
+                    foreach (var s in botSpans) visibleBotW += (s.Item2 - s.Item1);
+                    if (visibleBotW >= 32)
+                    {
+                        double effectiveBotY = botY + 1.5;
+                        double botClearance = Math.Min(Math.Max(12, r.Height * 0.22), 34);
+                        ledges.Add(new TrackedLedge(
+                            id: SurfaceID.WindowBottom(win.Hwnd),
+                            xMin: xMin,
+                            xMax: xMax,
+                            y: effectiveBotY,
+                            rect: r,
+                            visibleSpans: botSpans,
+                            isWindow: false,
+                            topClearance: botClearance,
+                            visibleGlassRects: null,
+                            isWindowBottom: true
+                        ));
                     }
                 }
 

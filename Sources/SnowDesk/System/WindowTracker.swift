@@ -7,6 +7,7 @@ enum SurfaceID: Hashable, Sendable {
     case widget(CGWindowID)
     case stageManager(CGWindowID)
     case window(CGWindowID)
+    case windowBottom(CGWindowID)
 }
 
 struct ScreenMetrics: Sendable {
@@ -103,6 +104,8 @@ struct TrackedLedge: Sendable {
     let visibleSpans: [(CGFloat, CGFloat)]
     /// True for movable app windows (supports drag/shake snow spilloff)
     let isWindow: Bool
+    /// True for the optional bottom inner sill of normal app windows
+    let isWindowBottom: Bool
     /// True for desktop widgets
     let isWidget: Bool
     /// True for tilted Stage Manager thumbnails
@@ -111,6 +114,36 @@ struct TrackedLedge: Sendable {
     let topClearance: CGFloat
     /// Unoccluded convex glass quads (axis-aligned for windows/widgets, exact 3D trapezoid for Stage Manager cards)
     let visibleGlassQuads: [GlassQuad]
+
+    init(
+        id: SurfaceID,
+        xMin: CGFloat,
+        xMax: CGFloat,
+        yLeft: CGFloat,
+        yRight: CGFloat,
+        rect: CGRect,
+        visibleSpans: [(CGFloat, CGFloat)],
+        isWindow: Bool,
+        isWindowBottom: Bool = false,
+        isWidget: Bool,
+        isStageManager: Bool,
+        topClearance: CGFloat,
+        visibleGlassQuads: [GlassQuad]
+    ) {
+        self.id = id
+        self.xMin = xMin
+        self.xMax = xMax
+        self.yLeft = yLeft
+        self.yRight = yRight
+        self.rect = rect
+        self.visibleSpans = visibleSpans
+        self.isWindow = isWindow
+        self.isWindowBottom = isWindowBottom
+        self.isWidget = isWidget
+        self.isStageManager = isStageManager
+        self.topClearance = topClearance
+        self.visibleGlassQuads = visibleGlassQuads
+    }
 }
 
 struct ScreenWindowSnapshot: Sendable {
@@ -161,7 +194,8 @@ final class WindowTracker: @unchecked Sendable {
     func captureSnapshot(
         metrics: ScreenMetrics,
         includeWindows: Bool,
-        includeWidgets: Bool = true
+        includeWidgets: Bool = true,
+        includeWindowBottoms: Bool = true
     ) -> ScreenWindowSnapshot {
         let screenFrame = metrics.frame
         let localWidth = screenFrame.width
@@ -209,8 +243,12 @@ final class WindowTracker: @unchecked Sendable {
                 )
                 stageManagerAllRects.append(localRect)
 
-                // Actual thumbnail cards are wider/taller than the small 66x82 floating app-icon badges
-                if localRect.width >= 85 && localRect.height >= 75 &&
+                // Actual thumbnail cards sit inside the screen edge (unlike the 66x82 floating app-icon badges at x = -7)
+                // Support narrow cards too (e.g. System Settings at ~79pt wide) while excluding app-icon badges.
+                let isIconBadge = (localRect.minX < 2 || localRect.maxX > localWidth - 2) ||
+                    (localRect.width <= 70 && localRect.height <= 86)
+                if !isIconBadge &&
+                    localRect.width >= 64 && localRect.height >= 64 &&
                     localRect.width <= localWidth * 0.30 && localRect.height <= localHeight * 0.40 {
                     let wid = (entry[kCGWindowNumber as String] as? CGWindowID) ?? 0
                     // Deduplicate stacked cards belonging to the same Stage Manager group (keep frontmost)
@@ -441,74 +479,96 @@ final class WindowTracker: @unchecked Sendable {
             }
         }
 
-        // 3.5 Tilted macOS Stage Manager thumbnails (exact 1-point 3D perspective trapezoid relative to vertical center!)
+        // 3.5 Tilted macOS Stage Manager thumbnails (true width-aware 1-point 3D vanishing-point projection!)
+        // Every Stage Manager card shares the same 3D yaw angle and camera horizon (screen vertical center),
+        // so all card top/bottom edges converge toward a single universal vanishing point (xVP, horizonY).
+        // Because wider cards recede deeper in Z than narrow cards, computing perspective from (xVP, horizonY)
+        // and each card's exact [r.minX, r.maxX] automatically matches narrow, medium, and wide cards alike!
         if includeWindows && !stageManagerThumbProxies.isEmpty {
             let horizonY = localHeight * 0.50
+            // Vertical-FOV-proportional vanishing point distance from outer strip edge (calibrated to macOS WindowManager)
+            let vpDistance = localHeight * 1.144
             let windowOccluders = normalWindows.map(\.localRect)
-            let k: CGFloat = 0.095
-            let invK: CGFloat = k / (1.0 - k)
+            let topMargin: CGFloat = 0.7
+            let botMargin: CGFloat = 1.5
 
             for proxy in stageManagerThumbProxies {
                 let r = proxy.rect
-                let cornerInset: CGFloat = 7
+                let cornerInset: CGFloat = min(7.0, r.width * 0.08)
                 let xMin = max(0, r.minX + cornerInset)
                 let xMax = min(localWidth, r.maxX - cornerInset)
-                guard xMax - xMin >= 55 && r.maxY >= 24 && r.maxY <= menuBarBottomY - 4 else { continue }
+                guard xMax - xMin >= 42 && r.maxY >= 24 && r.maxY <= menuBarBottomY - 4 else { continue }
 
-                // Compute exact 1-point 3D perspective trapezoid for both TOP and BOTTOM edges:
-                // Near edge sits on outer side of strip; far edge compresses toward screen vertical center (horizonY).
                 let isOnLeftSide = r.midX < localWidth * 0.5
+                let xVP = isOnLeftSide ? vpDistance : (localWidth - vpDistance)
+                let nearX = isOnLeftSide ? r.minX : r.maxX
+                let farX = isOnLeftSide ? r.maxX : r.minX
 
-                let topDelta = r.maxY - horizonY
+                // Horizontal distances from card's near/far edges to the universal vanishing point
+                let dNear = max(120.0, abs(xVP - nearX))
+                let dFar = max(60.0, abs(xVP - farX))
+
+                // Exact 1-point perspective projection along the ray toward (xVP, horizonY) for TOP edge
                 let nearTop: CGFloat
                 let farTop: CGFloat
-                if topDelta >= 0 {
-                    nearTop = r.maxY - 2.5
-                    farTop = nearTop - topDelta * k
+                if r.maxY >= horizonY {
+                    // Above horizon: outer (near) corner is highest, inner (far) corner foreshortens downward toward horizonY
+                    nearTop = r.maxY - topMargin
+                    farTop = horizonY + (nearTop - horizonY) * (dFar / dNear)
                 } else {
-                    farTop = r.maxY - 2.5
-                    nearTop = farTop + topDelta * invK
+                    // Below horizon: inner (far) corner is highest, outer (near) corner extends downward away from horizonY
+                    farTop = r.maxY - topMargin
+                    nearTop = horizonY + (farTop - horizonY) * (dNear / dFar)
                 }
 
-                let botDelta = r.minY - horizonY
+                // Exact 1-point perspective projection along the ray toward (xVP, horizonY) for BOTTOM edge
                 let nearBot: CGFloat
                 let farBot: CGFloat
-                if botDelta <= 0 {
-                    nearBot = r.minY + 3.0
-                    farBot = nearBot - botDelta * k
+                if r.minY <= horizonY {
+                    // Below horizon: outer (near) bottom corner is lowest, inner (far) bottom corner rises toward horizonY
+                    nearBot = r.minY + botMargin
+                    farBot = horizonY + (nearBot - horizonY) * (dFar / dNear)
                 } else {
-                    farBot = r.minY + 3.0
-                    nearBot = farBot + botDelta * invK
+                    // Above horizon: inner (far) bottom corner is lowest, outer (near) bottom corner rises away from horizonY
+                    farBot = r.minY + botMargin
+                    nearBot = horizonY + (farBot - horizonY) * (dNear / dFar)
                 }
 
-                let yLeft = isOnLeftSide ? nearTop : farTop
-                let yRight = isOnLeftSide ? farTop : nearTop
-                let botYLeft = isOnLeftSide ? nearBot : farBot
-                let botYRight = isOnLeftSide ? farBot : nearBot
-                let maxTopY = max(yLeft, yRight)
+                // Full un-inset trapezoid corner heights at [r.minX, r.maxX]
+                let fullTopLeft = isOnLeftSide ? nearTop : farTop
+                let fullTopRight = isOnLeftSide ? farTop : nearTop
+                let fullBotLeft = isOnLeftSide ? nearBot : farBot
+                let fullBotRight = isOnLeftSide ? farBot : nearBot
+
+                // Interpolate ledge endpoints at the exact corner-inset positions [xMin, xMax] so the slope & height stay exact!
+                let fullSpan = max(1.0, r.width)
+                let uMin = max(0.0, min(1.0, (xMin - r.minX) / fullSpan))
+                let uMax = max(0.0, min(1.0, (xMax - r.minX) / fullSpan))
+                let yLeft = fullTopLeft + (fullTopRight - fullTopLeft) * uMin
+                let yRight = fullTopLeft + (fullTopRight - fullTopLeft) * uMax
+                let maxTopY = max(fullTopLeft, fullTopRight)
 
                 var spans: [(CGFloat, CGFloat)] = [(xMin, xMax)]
                 for front in windowOccluders {
-                    if front.minY <= maxTopY + 12 && front.maxY >= min(botYLeft, botYRight) - 4 {
+                    if front.minY <= maxTopY + 12 && front.maxY >= min(fullBotLeft, fullBotRight) - 4 {
                         spans = subtractInterval(from: spans, remove: (front.minX - 2, front.maxX + 2))
                         if spans.isEmpty { break }
                     }
                 }
 
                 let visibleW = spans.reduce(CGFloat(0)) { $0 + ($1.1 - $1.0) }
-                if visibleW >= 32 {
-                    let fullSpan = max(1.0, r.width)
+                if visibleW >= 28 {
                     var smQuads: [GlassQuad] = []
                     for (sx0, sx1) in spans {
                         let gx0 = max(r.minX + 3.0, sx0)
                         let gx1 = min(r.maxX - 3.0, sx1)
-                        guard gx1 - gx0 >= 28 else { continue }
+                        guard gx1 - gx0 >= 24 else { continue }
                         let u0 = max(0.0, min(1.0, (gx0 - r.minX) / fullSpan))
                         let u1 = max(0.0, min(1.0, (gx1 - r.minX) / fullSpan))
-                        let t0 = min(menuBarBottomY, yLeft + (yRight - yLeft) * u0)
-                        let t1 = min(menuBarBottomY, yLeft + (yRight - yLeft) * u1)
-                        let b0 = max(0, botYLeft + (botYRight - botYLeft) * u0)
-                        let b1 = max(0, botYLeft + (botYRight - botYLeft) * u1)
+                        let t0 = min(menuBarBottomY, fullTopLeft + (fullTopRight - fullTopLeft) * u0)
+                        let t1 = min(menuBarBottomY, fullTopLeft + (fullTopRight - fullTopLeft) * u1)
+                        let b0 = max(0, fullBotLeft + (fullBotRight - fullBotLeft) * u0)
+                        let b1 = max(0, fullBotLeft + (fullBotRight - fullBotLeft) * u1)
                         if (t0 - b0) >= 24 && (t1 - b1) >= 24 {
                             smQuads.append(GlassQuad(
                                 tl: CGPoint(x: gx0, y: t0),
@@ -564,7 +624,7 @@ final class WindowTracker: @unchecked Sendable {
                     let visibleWidth = spans.reduce(CGFloat(0)) { $0 + ($1.1 - $1.0) }
                     if visibleWidth >= 32 {
                         let rawClearance = menuBarBottomY - topY
-                        let effectiveY = rawClearance < 6 ? (topY - 5) : (topY - 1)
+                        let effectiveY = rawClearance < 6 ? (topY - 3) : (topY + 0.5)
                         let effectiveClearance = max(14, rawClearance)
                         let winGlassBase = r.insetBy(dx: 2.0, dy: 2.0).intersection(screenClip)
                         let glassQuads: [GlassQuad] = winGlassBase.isNull
@@ -585,6 +645,38 @@ final class WindowTracker: @unchecked Sendable {
                             visibleGlassQuads: glassQuads
                         ))
                         addedCount += 1
+                    }
+                }
+
+                // Optional bottom-edge snow sill for normal windows (snow accumulates along bottom bezel & spills off both ends!)
+                let botY = r.minY
+                if includeWindowBottoms && xMax - xMin >= 70 && r.height >= 80 && botY >= 14 && botY <= menuBarBottomY - 36 {
+                    var botSpans: [(CGFloat, CGFloat)] = [(xMin, xMax)]
+                    for front in occluders {
+                        if front.minY <= botY + 12 && front.maxY >= botY - 4 {
+                            botSpans = subtractInterval(from: botSpans, remove: (front.minX - 2, front.maxX + 2))
+                            if botSpans.isEmpty { break }
+                        }
+                    }
+                    let visibleBotWidth = botSpans.reduce(CGFloat(0)) { $0 + ($1.1 - $1.0) }
+                    if visibleBotWidth >= 32 {
+                        let effectiveBotY = botY + 1.5
+                        let botClearance = min(max(12, r.height * 0.22), 34)
+                        ledges.append(TrackedLedge(
+                            id: .windowBottom(win.id),
+                            xMin: xMin,
+                            xMax: xMax,
+                            yLeft: effectiveBotY,
+                            yRight: effectiveBotY,
+                            rect: r,
+                            visibleSpans: botSpans,
+                            isWindow: false,
+                            isWindowBottom: true,
+                            isWidget: false,
+                            isStageManager: false,
+                            topClearance: botClearance,
+                            visibleGlassQuads: []
+                        ))
                     }
                 }
 

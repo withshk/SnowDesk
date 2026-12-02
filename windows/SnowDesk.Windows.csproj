@@ -9,7 +9,7 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AssemblyName>SnowDesk</AssemblyName>
     <RootNamespace>SnowDesk</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <Product>SnowDesk</Product>
     <Description>Interactive desktop snow, snowballs, and snowmen for Windows</Description>
     <ApplicationIcon>Resources\AppIcon.ico</ApplicationIcon>

@@ -124,7 +124,7 @@ public sealed class SnowWorld
         foreach (var kv in Surfaces)
         {
             var surface = kv.Value;
-            if (surface.IsWindow) continue;
+            if (surface.IsWindow || surface.IsWindowBottom) continue;
             int count = surface.BinCount;
             if (count <= 6) continue;
             for (int i = 0; i < count; i++)
@@ -147,9 +147,9 @@ public sealed class SnowWorld
         {
             activeIds.Add(ledge.Id);
             OrderedSurfaceIds.Add(ledge.Id);
-            double maxDepth = ledge.IsWindow
-                ? prefs.MaxSnowDepth.MaxWindowDepth()
-                : prefs.MaxSnowDepth.MaxBottomDepth();
+            double maxDepth = ledge.IsWindowBottom
+                ? Math.Min(22.0, prefs.MaxSnowDepth.MaxWindowDepth() * 0.68)
+                : (ledge.IsWindow ? prefs.MaxSnowDepth.MaxWindowDepth() : prefs.MaxSnowDepth.MaxBottomDepth());
 
             if (Surfaces.TryGetValue(ledge.Id, out var existing))
             {
@@ -159,7 +159,7 @@ public sealed class SnowWorld
 
                 double dx = existing.XMin - prevX;
                 double dy = existing.Y - prevY;
-                if (ledge.IsWindow && (Math.Abs(dx) > 0.01 || Math.Abs(dy) > 0.01))
+                if ((ledge.IsWindow || ledge.IsWindowBottom) && (Math.Abs(dx) > 0.01 || Math.Abs(dy) > 0.01))
                 {
                     ApplyWindowMotionToEntities(existing, dx, dy, dt);
                 }
@@ -185,7 +185,7 @@ public sealed class SnowWorld
         foreach (var id in toRemove)
         {
             var removed = Surfaces[id];
-            if (removed.IsWindow && removed.HasVisibleSnow)
+            if ((removed.IsWindow || removed.IsWindowBottom) && removed.HasVisibleSnow)
             {
                 int step = Math.Max(1, removed.BinCount / 22);
                 for (int i = 0; i < removed.BinCount; i += step)
@@ -359,6 +359,14 @@ public sealed class SnowWorld
         foreach (var surface in Surfaces.Values)
         {
             surface.Relax(dt);
+            if (surface.IsWindowBottom)
+            {
+                var edgeDrips = surface.StepBottomEdgeOverflow(dt, CurrentWind, _rng);
+                foreach (var drip in edgeDrips)
+                {
+                    SpawnBurst(drip.X, drip.Y, drip.Vx, drip.Vy, drip.Size, 2.0 + _rng.NextDouble() * 1.2, canDeposit: true);
+                }
+            }
             if (prefs.IsMelting)
                 surface.Melt(22.0, dt);
             else if (isRain && surface.HasVisibleSnow)
@@ -470,14 +478,17 @@ public sealed class SnowWorld
                 {
                     if (!Surfaces.TryGetValue(OrderedSurfaceIds[s], out var surface)) continue;
                     if (surface.IsWindow && f.Depth < 0.32) continue;
+                    if (surface.IsWindowBottom && f.Depth < 0.14) continue;
                     if (f.X < surface.XMin || f.X > surface.XMax) continue;
                     double topY = surface.SurfaceTopY(f.X);
                     if (prevY >= topY - 3 && f.Y <= topY)
                     {
-                        double maxDepth = surface.IsWindow
-                            ? prefs.MaxSnowDepth.MaxWindowDepth()
-                            : prefs.MaxSnowDepth.MaxBottomDepth();
-                        double amount = (0.34 + f.Radius * 0.14) * accumScale;
+                        if (surface.IsWindow && prefs.AccumulateOnWindowBottoms && _rng.NextDouble() > 0.78)
+                            continue;
+                        double maxDepth = surface.IsWindowBottom
+                            ? Math.Min(22.0, prefs.MaxSnowDepth.MaxWindowDepth() * 0.68)
+                            : (surface.IsWindow ? prefs.MaxSnowDepth.MaxWindowDepth() : prefs.MaxSnowDepth.MaxBottomDepth());
+                        double amount = (0.34 + f.Radius * 0.14) * accumScale * (surface.IsWindowBottom ? 1.18 : 1.0);
                         if (surface.Deposit(f.X, amount, maxDepth))
                         {
                             landed = true;
@@ -647,9 +658,9 @@ public sealed class SnowWorld
 
         foreach (var surface in Surfaces.Values)
         {
-            double maxDepth = surface.IsWindow
-                ? prefs.MaxSnowDepth.MaxWindowDepth()
-                : prefs.MaxSnowDepth.MaxBottomDepth();
+            double maxDepth = surface.IsWindowBottom
+                ? Math.Min(22.0, prefs.MaxSnowDepth.MaxWindowDepth() * 0.68)
+                : (surface.IsWindow ? prefs.MaxSnowDepth.MaxWindowDepth() : prefs.MaxSnowDepth.MaxBottomDepth());
             var (swept, spray) = surface.PushSnow(pt.X, pt.Y, _cursorVelocity.X, _cursorVelocity.Y, pushRadius, maxDepth, _rng);
             if (swept > 0)
             {
@@ -686,11 +697,19 @@ public sealed class SnowWorld
                 bool hasNearby = Snowballs.Any(b => Hypot(b.X - pt.X, b.Y - pt.Y) < b.Radius + 26);
                 if (!hasNearby)
                 {
-                    double initR = IsAltScoopDragging ? 12.5 : 11.0;
-                    double spawnX = pt.X + dir * 10;
-                    double surfaceY = touched.SurfaceTopY(spawnX);
+                    double spawnX = Math.Clamp(pt.X + dir * 10, touched.XMin + 6, Math.Max(touched.XMin + 6, touched.XMax - 6));
+                    // Absorb ALL snow under the scooped zone so the snowball forms cleanly from the ground up
+                    double absorbedAtSpawn = touched.AbsorbPath(
+                        pt.X - dir * 12,
+                        spawnX + dir * 12,
+                        IsAltScoopDragging ? 24.0 : 20.0
+                    );
+                    double gatheredMass = absorbedAtSpawn + _cursorSweepMass * 0.65;
+                    double baseMinR = IsAltScoopDragging ? 11.5 : 10.5;
+                    double initR = Math.Max(baseMinR, Math.Cbrt(Math.Max(0, gatheredMass) * 26.0));
+                    double baseLedgeY = touched.Y;
                     double rollVx = Math.Clamp(_cursorVelocity.X * 0.52, -300, 300);
-                    var ball = new Snowball(spawnX, surfaceY + initR * 0.85, initR, rollVx, 35, _rng)
+                    var ball = new Snowball(spawnX, baseLedgeY + initR * 0.90, initR, rollVx, 18, _rng)
                     {
                         AttachedSurfaceId = touched.Id,
                         IsGrounded = true
@@ -705,8 +724,8 @@ public sealed class SnowWorld
                     for (int i = 0; i < 6; i++)
                     {
                         SpawnBurst(
-                            spawnX,
-                            surfaceY + 4,
+                            spawnX + (_rng.NextDouble() * 2 - 1) * initR * 0.5,
+                            baseLedgeY + initR * 0.5,
                             rollVx * 0.35 + (_rng.NextDouble() * 110 - 55),
                             30 + _rng.NextDouble() * 65,
                             2.0 + _rng.NextDouble() * 2.2,
@@ -854,24 +873,34 @@ public sealed class SnowWorld
         {
             var ball = Snowballs.FirstOrDefault(b => b.Id == GrabbedTarget.Value.Id);
             if (ball == null) return;
-            ball.X = Math.Clamp(point.X + _dragOffset.X, ball.Radius, Bounds.Width - ball.Radius);
-            ball.Y = Math.Clamp(point.Y + _dragOffset.Y, ball.Radius, Bounds.Height - ball.Radius);
-            ball.Rotation -= _dragVelocity.X * 0.002;
+            double prevX = ball.X;
+            double clampRX = Math.Min(ball.Radius, Bounds.Width * 0.48);
+            double clampRY = Math.Min(ball.Radius, Bounds.Height * 0.48);
+            ball.X = Math.Clamp(point.X + _dragOffset.X, clampRX, Bounds.Width - clampRX);
+            ball.Y = Math.Clamp(point.Y + _dragOffset.Y, clampRY, Bounds.Height - clampRY);
+            double dragStep = Math.Abs(ball.X - prevX);
+            ball.Rotation -= (ball.X - prevX) / Math.Max(ball.Radius, 6.0);
 
-            foreach (var surface in Surfaces.Values)
+            if (dragStep > 0.25)
             {
-                if (ball.X < surface.XMin || ball.X > surface.XMax) continue;
-                double topY = surface.SurfaceTopY(ball.X);
-                if (Math.Abs((ball.Y - ball.Radius) - topY) < 12 && Math.Abs(_dragVelocity.X) > 40)
+                double contactR = Math.Min(26.0, Math.Max(7.0, ball.Radius * 0.65));
+                foreach (var surface in Surfaces.Values)
                 {
-                    double scooped = surface.Scoop(ball.X, ball.Radius * 0.72, 0.24);
-                    if (scooped > 0.1)
+                    if (ball.X + contactR < surface.XMin || ball.X - contactR > surface.XMax) continue;
+                    double ly = surface.Y;
+                    double topY = surface.SurfaceTopY(ball.X);
+                    double ballBottom = ball.Y - ball.Radius;
+                    if (ballBottom >= ly - 14 && ballBottom <= topY + 14)
                     {
-                        ball.Grow(scooped);
-                        if (_crunchCooldown <= 0)
+                        double absorbed = surface.AbsorbPath(prevX, ball.X, contactR);
+                        if (absorbed > 0.05)
                         {
-                            Audio?.PlaySnowCrunch(0.45f);
-                            _crunchCooldown = 0.13;
+                            ball.Grow(absorbed);
+                            if (_crunchCooldown <= 0)
+                            {
+                                Audio?.PlaySnowCrunch(0.45f);
+                                _crunchCooldown = 0.13;
+                            }
                         }
                     }
                 }
@@ -883,7 +912,8 @@ public sealed class SnowWorld
         {
             var man = Snowmen.FirstOrDefault(m => m.Id == GrabbedTarget.Value.Id);
             if (man == null) return;
-            man.X = Math.Clamp(point.X + _dragOffset.X, man.BottomRadius, Bounds.Width - man.BottomRadius);
+            double manClampX = Math.Min(man.BottomRadius, Bounds.Width * 0.48);
+            man.X = Math.Clamp(point.X + _dragOffset.X, manClampX, Bounds.Width - manClampX);
             man.Y = Math.Clamp(point.Y + _dragOffset.Y, 0, Math.Max(0, Bounds.Height - man.TotalHeight));
             man.WobbleAngle = Math.Clamp(-_dragVelocity.X * 0.0005, -0.35, 0.35);
         }
@@ -1025,23 +1055,32 @@ public sealed class SnowWorld
                 ball.Vy += Gravity * dt * 0.35;
             }
 
+            double prevX = ball.X;
             double prevBottom = ball.Y - ball.Radius;
             ball.X += ball.Vx * dt;
             ball.Y += ball.Vy * dt;
 
-            if (ball.X - ball.Radius < 0)
+            if (ball.Radius < Bounds.Width * 0.48)
             {
-                ball.X = ball.Radius;
-                ball.Vx = Math.Abs(ball.Vx) * 0.52;
-                ball.TriggerSquash(0.08);
+                if (ball.X - ball.Radius < 0)
+                {
+                    ball.X = ball.Radius;
+                    ball.Vx = Math.Abs(ball.Vx) * 0.52;
+                    ball.TriggerSquash(0.08);
+                }
+                else if (ball.X + ball.Radius > Bounds.Width)
+                {
+                    ball.X = Bounds.Width - ball.Radius;
+                    ball.Vx = -Math.Abs(ball.Vx) * 0.52;
+                    ball.TriggerSquash(0.08);
+                }
             }
-            else if (ball.X + ball.Radius > Bounds.Width)
+            else
             {
-                ball.X = Bounds.Width - ball.Radius;
-                ball.Vx = -Math.Abs(ball.Vx) * 0.52;
-                ball.TriggerSquash(0.08);
+                if (ball.X < 0) { ball.X = 0; ball.Vx = Math.Abs(ball.Vx) * 0.52; }
+                else if (ball.X > Bounds.Width) { ball.X = Bounds.Width; ball.Vx = -Math.Abs(ball.Vx) * 0.52; }
             }
-            if (ball.Y + ball.Radius > Bounds.Height)
+            if (ball.Radius < Bounds.Height * 0.48 && ball.Y + ball.Radius > Bounds.Height)
             {
                 ball.Y = Bounds.Height - ball.Radius;
                 ball.Vy = -Math.Abs(ball.Vy) * 0.4;
@@ -1057,16 +1096,16 @@ public sealed class SnowWorld
                 int bin = surface.BinIndex(ball.X);
                 if (bin >= 0 && !surface.VisibleMask[bin]) continue;
 
-                double topY = surface.SurfaceTopY(ball.X);
+                double ledgeY = surface.Y;
                 double newBottom = ball.Y - ball.Radius;
                 bool wasOnThis = ball.AttachedSurfaceId == id;
 
-                if ((ball.Vy <= 0 && prevBottom >= topY - 12 && newBottom <= topY + 3) ||
-                    (wasOnThis && newBottom <= topY + 8 && ball.Vy <= 25))
+                if ((ball.Vy <= 0 && prevBottom >= ledgeY - 14 && newBottom <= ledgeY + 4) ||
+                    (wasOnThis && newBottom <= ledgeY + 10 && ball.Vy <= 25))
                 {
-                    if (topY > bestY)
+                    if (ledgeY > bestY)
                     {
-                        bestY = topY;
+                        bestY = ledgeY;
                         landed = surface;
                     }
                 }
@@ -1077,7 +1116,7 @@ public sealed class SnowWorld
                 double impact = Math.Abs(ball.Vy);
                 bool wasAir = !ball.IsGrounded;
 
-                ball.Y = bestY + ball.Radius * 0.88;
+                ball.Y = bestY + ball.Radius * 0.92;
                 ball.AttachedSurfaceId = landed.Id;
                 ball.IsGrounded = true;
 
@@ -1106,38 +1145,23 @@ public sealed class SnowWorld
                     ball.Vy = 0;
                 }
 
-                double leftH = landed.HeightAt(Math.Max(landed.XMin, ball.X - 10));
-                double rightH = landed.HeightAt(Math.Min(landed.XMax, ball.X + 10));
-                double slope = (rightH - leftH) / 20.0;
-                ball.Vx -= slope * 210.0 * dt;
                 ball.Vx *= Math.Pow(0.22, dt);
                 if (Math.Abs(ball.Vx) < 4) ball.Vx = 0;
 
                 double rollDist = Math.Abs(ball.Vx * dt);
                 ball.Rotation -= (ball.Vx * dt) / Math.Max(ball.Radius, 6.0);
 
-                if (rollDist > 0.35 && Math.Abs(ball.Vx) > 22)
+                if (rollDist > 0.25 && Math.Abs(ball.Vx) > 14)
                 {
-                    double scooped = landed.Scoop(ball.X, ball.Radius * 0.78, Math.Min(0.32, rollDist * 0.045));
-                    if (scooped > 0.08)
+                    double contactR = Math.Min(26.0, Math.Max(7.0, ball.Radius * 0.65));
+                    double absorbed = landed.AbsorbPath(prevX, ball.X, contactR);
+                    if (absorbed > 0.05)
                     {
-                        ball.Grow(scooped);
+                        ball.Grow(absorbed);
                         if (_crunchCooldown <= 0 && Math.Abs(ball.Vx) > 55)
                         {
                             Audio?.PlaySnowCrunch((float)Math.Min(0.75, Math.Abs(ball.Vx) / 360.0));
                             _crunchCooldown = 0.16;
-                        }
-                        if (_rng.NextDouble() < 0.38)
-                        {
-                            SpawnBurst(
-                                ball.X - (ball.Vx > 0 ? ball.Radius * 0.6 : -ball.Radius * 0.6),
-                                bestY + 2,
-                                -ball.Vx * 0.18 + (_rng.NextDouble() * 50 - 25),
-                                18 + _rng.NextDouble() * 37,
-                                1.8 + _rng.NextDouble() * 1.7,
-                                0.3 + _rng.NextDouble() * 0.35,
-                                canDeposit: false
-                            );
                         }
                     }
                 }
@@ -1169,7 +1193,8 @@ public sealed class SnowWorld
 
             man.Vy += Gravity * dt * (man.IsGrounded ? 0.25 : 1.0);
             double prevY = man.Y;
-            man.X = Math.Clamp(man.X + man.Vx * dt, man.BottomRadius, Bounds.Width - man.BottomRadius);
+            double manClampX = Math.Min(man.BottomRadius, Bounds.Width * 0.48);
+            man.X = Math.Clamp(man.X + man.Vx * dt, manClampX, Bounds.Width - manClampX);
             man.Y += man.Vy * dt;
 
             SnowSurface? landed = null;
@@ -1793,9 +1818,9 @@ public sealed class SnowWorld
                     double topY = surface.SurfaceTopY(p.X);
                     if (prevY >= topY - 4 && p.Y <= topY)
                     {
-                        double maxDepth = surface.IsWindow
-                            ? prefs.MaxSnowDepth.MaxWindowDepth()
-                            : prefs.MaxSnowDepth.MaxBottomDepth();
+                        double maxDepth = surface.IsWindowBottom
+                            ? Math.Min(22.0, prefs.MaxSnowDepth.MaxWindowDepth() * 0.68)
+                            : (surface.IsWindow ? prefs.MaxSnowDepth.MaxWindowDepth() : prefs.MaxSnowDepth.MaxBottomDepth());
                         surface.Deposit(p.X, p.Radius * 0.42, maxDepth);
                         settled = true;
                         break;
@@ -1970,6 +1995,7 @@ public sealed class SnowWorld
             for (int s = OrderedSurfaceIds.Count - 1; s >= 0; s--)
             {
                 if (!Surfaces.TryGetValue(OrderedSurfaceIds[s], out var surface)) continue;
+                if (surface.IsWindowBottom) continue;
                 if (surface.IsWindow && drop.Depth < 0.34) continue;
                 if (drop.X < surface.XMin || drop.X > surface.XMax) continue;
                 int bin = surface.BinIndex(drop.X);
