@@ -342,13 +342,14 @@ final class MetalSnowView: NSView {
             }
         }
         for ball in world.snowballs {
+            let visR = ball.radius * ball.spawnScale
             let sy = ball.squashY
             let sx = 1.0 / sqrt(max(0.65, sy))
             if ball.isGrounded {
-                appendEllipse(cx: ball.x, cy: ball.y - ball.radius + 1, rx: ball.radius * 0.88 * sx, ry: max(2.0, ball.radius * 0.17), color: SIMD4(0.16, 0.28, 0.46, 0.20), segments: 16)
+                appendEllipse(cx: ball.x, cy: ball.y - visR + 1, rx: visR * 0.88 * sx, ry: max(2.0, visR * 0.17), color: SIMD4(0.16, 0.28, 0.46, 0.20), segments: 16)
             }
             if world.hoveredTarget == .snowball(ball.id) || world.grabbedTarget == .snowball(ball.id) {
-                let hr = ball.radius + 3.5 + sin(animPhase * 2.2)
+                let hr = visR + 3.5 + sin(animPhase * 2.2)
                 appendRing(cx: ball.x, cy: ball.y, radius: hr, thickness: 2.2, color: SIMD4(0.46, 0.78, 1.0, 0.84), segments: 28)
             }
         }
@@ -1123,11 +1124,11 @@ final class MetalSnowView: NSView {
         colorVertices.removeAll(keepingCapacity: true)
 
         for ball in world.snowballs {
-            let r = ball.radius
+            let r = ball.radius * ball.spawnScale
             let sy = ball.squashY
             let sx = 1.0 / sqrt(max(0.65, sy))
             let halfBox = r / 0.84
-            let centerY = (ball.y - r) + r * sy
+            let centerY = (ball.y - ball.radius) + r * sy
             appendAxisAlignedSpriteQuad(
                 into: &sphereQuads,
                 cx: Float(ball.x),
@@ -1802,7 +1803,7 @@ final class MetalSnowView: NSView {
             return cached
         }
 
-        let maxR = man.bottomRadius
+        let maxR = man.tiers.map(\.radius).max() ?? man.bottomRadius
         let logicalW = ceil(maxR * 4.8 + 28)
         let logicalH = ceil(man.totalHeight + man.headTier.radius * 2.2 + 26)
         let anchorBottomY: CGFloat = 12.0
@@ -1830,7 +1831,7 @@ final class MetalSnowView: NSView {
     // MARK: - Crisp 2x Retina CoreGraphics Vector Illustration Helpers (cached into GPU textures!)
 
     private func drawSnowmanIllustration(_ man: Snowman, in ctx: CGContext) {
-        let torso = man.tiers.count >= 3 ? man.tiers[1] : man.tiers[0]
+        let torso = man.tiers[max(0, man.tiers.count - 2)]
 
         // Twig arms
         let r = torso.radius

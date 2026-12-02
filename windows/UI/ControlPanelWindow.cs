@@ -36,6 +36,7 @@ public sealed class ControlPanelWindow : Window
 
     private readonly StackPanel _snowDepthSection;
     private readonly RadioButton[] _depthRadios = new RadioButton[3];
+    private readonly RadioButton[] _dropLimitRadios = new RadioButton[4];
 
     private readonly StackPanel _snowActionsPanel;
     private readonly Grid _rainActionsPanel;
@@ -44,6 +45,7 @@ public sealed class ControlPanelWindow : Window
     private readonly CheckBox _soundCheck;
     private readonly Slider _volumeSlider;
     private readonly CheckBox _windowBottomSnowCheck;
+    private readonly CheckBox _cursorPushSnowballsCheck;
     private readonly CheckBox _autoPauseFsCheck;
     private readonly CheckBox _lowPowerCheck;
     private readonly TextBlock _tipsText;
@@ -261,6 +263,18 @@ public sealed class ControlPanelWindow : Window
             depthPanel.Children.Add(rb);
         }
         _snowDepthSection.Children.Add(depthPanel);
+
+        _snowDepthSection.Children.Add(MakeSectionLabel("창 낙하 눈 개수", textPrimary));
+        var dropPanel = new UniformGrid { Columns = 4, Margin = new Thickness(0, 4, 0, 8) };
+        WindowDropLimitPreset[] drops = { WindowDropLimitPreset.Low, WindowDropLimitPreset.Normal, WindowDropLimitPreset.High, WindowDropLimitPreset.Unlimited };
+        for (int i = 0; i < drops.Length; i++)
+        {
+            var preset = drops[i];
+            var rb = MakeChipRadio(preset.Label(), "DropLimitGroup", () => _preferences.WindowDropLimit = preset);
+            _dropLimitRadios[i] = rb;
+            dropPanel.Children.Add(rb);
+        }
+        _snowDepthSection.Children.Add(dropPanel);
         stack.Children.Add(_snowDepthSection);
 
         stack.Children.Add(MakeDivider(dividerBrush));
@@ -351,6 +365,20 @@ public sealed class ControlPanelWindow : Window
             if (!_isSyncing) _preferences.AccumulateOnWindowBottoms = _windowBottomSnowCheck.IsChecked == true;
         };
         stack.Children.Add(_windowBottomSnowCheck);
+
+        _cursorPushSnowballsCheck = new CheckBox
+        {
+            Content = "커서로 눈덩이 밀어 굴리기",
+            Foreground = textPrimary,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 2, 0, 4),
+            ToolTip = "켜면 커서만 스쳐도 눈덩이가 굴러가고, 끄면 커서를 올릴 때 멈춰서 클릭으로 잡기 쉬워집니다"
+        };
+        _cursorPushSnowballsCheck.Click += (_, _) =>
+        {
+            if (!_isSyncing) _preferences.CursorPushSnowballs = _cursorPushSnowballsCheck.IsChecked == true;
+        };
+        stack.Children.Add(_cursorPushSnowballsCheck);
 
         _autoPauseFsCheck = new CheckBox
         {
@@ -484,6 +512,7 @@ public sealed class ControlPanelWindow : Window
 
             _snowDepthSection.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
             _depthRadios[(int)_preferences.MaxSnowDepth].IsChecked = true;
+            _dropLimitRadios[(int)_preferences.WindowDropLimit].IsChecked = true;
 
             _snowActionsPanel.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
             _rainActionsPanel.Visibility = isRain ? Visibility.Visible : Visibility.Collapsed;
@@ -496,6 +525,8 @@ public sealed class ControlPanelWindow : Window
             _windowBottomSnowCheck.IsChecked = _preferences.AccumulateOnWindowBottoms;
             _windowBottomSnowCheck.IsEnabled = !_preferences.BehindWindows;
             _windowBottomSnowCheck.Opacity = _preferences.BehindWindows ? 0.5 : 1.0;
+            _cursorPushSnowballsCheck.Visibility = isRain ? Visibility.Collapsed : Visibility.Visible;
+            _cursorPushSnowballsCheck.IsChecked = _preferences.CursorPushSnowballs;
             _autoPauseFsCheck.IsChecked = _preferences.AutoPauseFullScreen;
             _lowPowerCheck.IsChecked = _preferences.LowPowerThrottling;
 

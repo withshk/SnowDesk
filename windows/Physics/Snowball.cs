@@ -8,7 +8,7 @@ public readonly record struct SnowballSpeckle(double Angle, double DistFactor, d
 
 public sealed class Snowball
 {
-    public const double MinRadius = 9.0;
+    public const double MinRadius = 6.0;
 
     public Guid Id { get; } = Guid.NewGuid();
     public double X { get; set; }
@@ -24,6 +24,7 @@ public sealed class Snowball
 
     public double SquashY { get; private set; } = 1.0;
     private double _squashVel;
+    public double SpawnScale { get; set; } = 1.0;
     public double MergeCooldown { get; set; } = 0.25;
 
     public SnowballSpeckle[] Speckles { get; }
@@ -48,11 +49,11 @@ public sealed class Snowball
         }
     }
 
-    public bool Contains(Point point, double extraMargin = 8.0)
+    public bool Contains(Point point, double extraMargin = 14.0)
     {
         double dx = point.X - X;
         double dy = point.Y - Y;
-        double hr = Radius + extraMargin;
+        double hr = Math.Max(Radius + extraMargin, 24.0);
         return dx * dx + dy * dy <= hr * hr;
     }
 
@@ -75,5 +76,10 @@ public sealed class Snowball
         double force = (1.0 - SquashY) * 190.0 - _squashVel * 14.0;
         _squashVel += force * dt;
         SquashY += _squashVel * dt;
+        if (SpawnScale < 0.999)
+        {
+            SpawnScale += (1.0 - SpawnScale) * Math.Min(1.0, dt * 15.0);
+            if (SpawnScale > 0.996) SpawnScale = 1.0;
+        }
     }
 }

@@ -99,6 +99,45 @@ enum SnowDepthPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum WindowDropLimitPreset: String, CaseIterable, Identifiable {
+    case low = "적게"
+    case normal = "보통"
+    case high = "많이"
+    case unlimited = "무제한"
+
+    var id: String { rawValue }
+
+    /// Maximum simultaneous falling snow particles shed from windows (Int.max = unlimited)
+    var maxBurstParticles: Int {
+        switch self {
+        case .low: return 100
+        case .normal: return 320
+        case .high: return 900
+        case .unlimited: return Int.max
+        }
+    }
+
+    /// Maximum snow clumps emitted per frame when dragging/shaking a window edge
+    var maxEmitPerEvent: Int {
+        switch self {
+        case .low: return 5
+        case .normal: return 12
+        case .high: return 28
+        case .unlimited: return 120
+        }
+    }
+
+    /// Maximum flakes spawned across a closed/hidden window's top/bottom edge
+    var closedWindowMaxParticles: Int {
+        switch self {
+        case .low: return 10
+        case .normal: return 24
+        case .high: return 60
+        case .unlimited: return 400
+        }
+    }
+}
+
 @MainActor
 final class SnowPreferences: ObservableObject {
     private let defaults = UserDefaults.standard
@@ -125,6 +164,10 @@ final class SnowPreferences: ObservableObject {
         didSet { defaults.set(accumulateOnWindowBottoms, forKey: "accumulateOnWindowBottoms") }
     }
 
+    @Published var cursorPushSnowballs: Bool {
+        didSet { defaults.set(cursorPushSnowballs, forKey: "cursorPushSnowballs") }
+    }
+
     @Published var intensity: SnowIntensity {
         didSet { defaults.set(intensity.rawValue, forKey: "intensity") }
     }
@@ -135,6 +178,10 @@ final class SnowPreferences: ObservableObject {
 
     @Published var maxSnowDepth: SnowDepthPreset {
         didSet { defaults.set(maxSnowDepth.rawValue, forKey: "maxSnowDepth") }
+    }
+
+    @Published var windowDropLimit: WindowDropLimitPreset {
+        didSet { defaults.set(windowDropLimit.rawValue, forKey: "windowDropLimit") }
     }
 
     @Published var soundEnabled: Bool {
@@ -169,6 +216,7 @@ final class SnowPreferences: ObservableObject {
         self.lightningEnabled = defaults.object(forKey: "lightningEnabled") as? Bool ?? true
         self.behindWindows = defaults.object(forKey: "behindWindows") as? Bool ?? false
         self.accumulateOnWindowBottoms = defaults.object(forKey: "accumulateOnWindowBottoms") as? Bool ?? true
+        self.cursorPushSnowballs = defaults.object(forKey: "cursorPushSnowballs") as? Bool ?? false
         if let raw = defaults.string(forKey: "intensity"), let parsed = SnowIntensity(rawValue: raw) {
             self.intensity = parsed
         } else {
@@ -179,6 +227,11 @@ final class SnowPreferences: ObservableObject {
             self.maxSnowDepth = parsed
         } else {
             self.maxSnowDepth = .normal
+        }
+        if let rawDrop = defaults.string(forKey: "windowDropLimit"), let parsedDrop = WindowDropLimitPreset(rawValue: rawDrop) {
+            self.windowDropLimit = parsedDrop
+        } else {
+            self.windowDropLimit = .normal
         }
         self.soundEnabled = defaults.object(forKey: "soundEnabled") as? Bool ?? true
         self.soundVolume = defaults.object(forKey: "soundVolume") as? Double ?? 0.25

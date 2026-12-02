@@ -82,7 +82,7 @@ public sealed class SnowSurface
         TargetHeights[bin] = value;
     }
 
-    public List<ShedSnowParticle> Sync(TrackedLedge ledge, double dt, double maxDepth, Random rng)
+    public List<ShedSnowParticle> Sync(TrackedLedge ledge, double dt, double maxDepth, Random rng, int maxEmit = 12)
     {
         double safeDt = Math.Max(dt, 1.0 / 120.0);
         double dx = ledge.XMin - XMin;
@@ -178,7 +178,7 @@ public sealed class SnowSurface
                     double spilled = AdvectArrayLeft(Heights, -shiftBins);
                     AdvectArrayLeft(TargetHeights, -shiftBins);
                     _spillAccumLeft += spilled;
-                    EmitTrailingEdgeCascade(ref _spillAccumLeft, XMin, edgeH, -1.0, newVx, newVy, rng, shed);
+                    EmitTrailingEdgeCascade(ref _spillAccumLeft, XMin, edgeH, -1.0, newVx, newVy, maxEmit, rng, shed);
                 }
                 else
                 {
@@ -186,14 +186,15 @@ public sealed class SnowSurface
                     double spilled = AdvectArrayRight(Heights, shiftBins);
                     AdvectArrayRight(TargetHeights, shiftBins);
                     _spillAccumRight += spilled;
-                    EmitTrailingEdgeCascade(ref _spillAccumRight, XMax, edgeH, 1.0, newVx, newVy, rng, shed);
+                    EmitTrailingEdgeCascade(ref _spillAccumRight, XMax, edgeH, 1.0, newVx, newVy, maxEmit, rng, shed);
                 }
             }
 
             if (newVy < -85)
             {
                 double liftRatio = Math.Min(0.42, (Math.Abs(newVy) - 85) / 800.0);
-                int step = Math.Max(1, Heights.Length / 26);
+                int maxSamples = Math.Max(8, maxEmit * 2);
+                int step = Math.Max(1, Heights.Length / maxSamples);
                 for (int i = 0; i < Heights.Length; i += step)
                 {
                     double h = Heights[i];
@@ -314,12 +315,13 @@ public sealed class SnowSurface
         double dirOutward,
         double windowVx,
         double windowVy,
+        int maxEmit,
         Random rng,
         List<ShedSnowParticle> output)
     {
         const double unitMass = 1.05;
         int emitted = 0;
-        while (accum >= unitMass && emitted < 12)
+        while (accum >= unitMass && emitted < maxEmit)
         {
             accum -= unitMass;
             emitted++;
@@ -330,7 +332,8 @@ public sealed class SnowSurface
             double size = 2.6 + rng.NextDouble() * 3.0;
             output.Add(new ShedSnowParticle(px, py, pvx, pvy, size));
         }
-        if (accum > 24.0) accum = 24.0;
+        double maxAccum = Math.Max(24.0, maxEmit * 2.0);
+        if (accum > maxAccum) accum = maxAccum;
     }
 
     public void UpdateVisibleMask(List<(double Start, double End)> spans)

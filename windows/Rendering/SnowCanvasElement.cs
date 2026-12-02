@@ -543,10 +543,10 @@ public sealed class SnowCanvasElement : FrameworkElement
 
     private void DrawSnowball(DrawingContext dc, Snowball ball, bool highlighted)
     {
-        double r = ball.Radius;
+        double r = ball.Radius * ball.SpawnScale;
         double sy = ball.SquashY;
         double sx = 1.0 / Math.Sqrt(Math.Max(0.65, sy));
-        double drawBaseY = ToDrawY(ball.Y - r);
+        double drawBaseY = ToDrawY(ball.Y - ball.Radius);
 
         if (ball.IsGrounded)
         {
@@ -616,7 +616,7 @@ public sealed class SnowCanvasElement : FrameworkElement
         }
 
         // 1. Twig arms
-        var torso = man.Tiers.Count >= 3 ? man.Tiers[1] : man.Tiers[0];
+        var torso = man.Tiers[Math.Max(0, man.Tiers.Count - 2)];
         DrawTwigArms(dc, torso);
 
         // 2. Layered snow spheres

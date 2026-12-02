@@ -96,7 +96,8 @@ final class SnowSurface {
     func applyLiveDragPosition(
         newXMin: CGFloat,
         newY: CGFloat,
-        dt: CGFloat
+        dt: CGFloat,
+        maxEmit: Int = 12
     ) -> [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] {
         let width = xMax - xMin
         let dx = newXMin - xMin
@@ -113,7 +114,7 @@ final class SnowSurface {
             visibleGlassQuads = visibleGlassQuads.map { $0.offsetBy(dx: dx, dy: dy) }
         }
 
-        return stepWindowMotionPhysics(dx: dx, dy: dy, oldY: oldY, dt: dt)
+        return stepWindowMotionPhysics(dx: dx, dy: dy, oldY: oldY, dt: dt, maxEmit: maxEmit)
     }
 
     /// Updates position, width, visibility, and computes velocity/acceleration from WindowTracker snapshots.
@@ -122,7 +123,8 @@ final class SnowSurface {
         with ledge: TrackedLedge,
         dt: CGFloat,
         maxDepth: CGFloat,
-        skipPositionUpdate: Bool = false
+        skipPositionUpdate: Bool = false,
+        maxEmit: Int = 12
     ) -> [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] {
         let oldXMin = self.xMin
         let oldY = self.y
@@ -213,7 +215,7 @@ final class SnowSurface {
             }
         }
 
-        return stepWindowMotionPhysics(dx: dx, dy: dy, oldY: oldY, dt: dt)
+        return stepWindowMotionPhysics(dx: dx, dy: dy, oldY: oldY, dt: dt, maxEmit: maxEmit)
     }
 
     /// Inertial trailing-edge snow sliding & cascade physics when moving or shaking a window.
@@ -221,7 +223,8 @@ final class SnowSurface {
         dx: CGFloat,
         dy: CGFloat,
         oldY: CGFloat,
-        dt: CGFloat
+        dt: CGFloat,
+        maxEmit: Int = 12
     ) -> [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)] {
         let safeDt = max(dt, 1.0 / 240.0)
         let newVx = dx / safeDt
@@ -272,6 +275,7 @@ final class SnowSurface {
                     dirOutward: -1,
                     windowVx: self.vx,
                     windowVy: self.vy,
+                    maxEmit: maxEmit,
                     into: &shedParticles
                 )
             } else {
@@ -285,6 +289,7 @@ final class SnowSurface {
                     dirOutward: 1,
                     windowVx: self.vx,
                     windowVy: self.vy,
+                    maxEmit: maxEmit,
                     into: &shedParticles
                 )
             }
@@ -293,7 +298,8 @@ final class SnowSurface {
         // Downward drag pulls window out from under snow
         if self.vy < -85 {
             let liftRatio = min(0.38, (abs(self.vy) - 85) / 820.0) * min(1.0, safeDt * 60.0)
-            let step = max(1, heights.count / 26)
+            let maxSamples = max(8, maxEmit * 2)
+            let step = max(1, heights.count / maxSamples)
             for i in stride(from: 0, to: heights.count, by: step) {
                 let h = heights[i]
                 guard h > 1.2 else { continue }
@@ -406,11 +412,12 @@ final class SnowSurface {
         dirOutward: CGFloat,
         windowVx: CGFloat,
         windowVy: CGFloat,
+        maxEmit: Int,
         into output: inout [(x: CGFloat, y: CGFloat, vx: CGFloat, vy: CGFloat, size: CGFloat)]
     ) {
         let unitMass: CGFloat = 1.05
         var emitted = 0
-        while accum >= unitMass && emitted < 12 {
+        while accum >= unitMass && emitted < maxEmit {
             accum -= unitMass
             emitted += 1
             let px = edgeX + dirOutward * CGFloat.random(in: 2.5...10.5)
@@ -420,7 +427,8 @@ final class SnowSurface {
             let clumpSize = CGFloat.random(in: 2.4...5.2)
             output.append((x: px, y: py, vx: pvX, vy: pvY, size: clumpSize))
         }
-        if accum > 24.0 { accum = 24.0 }
+        let maxAccum = CGFloat(max(24, maxEmit * 2))
+        if accum > maxAccum { accum = maxAccum }
     }
 
     func updateVisibleMask(spans: [(CGFloat, CGFloat)]) {

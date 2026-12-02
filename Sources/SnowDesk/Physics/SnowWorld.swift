@@ -81,7 +81,8 @@ final class SnowWorld {
     private let maxSnowballs = 24
     private let maxSnowmen = 10
     private let maxSnowplows = 4
-    private let maxBurstParticles = 320
+    private var currentMaxBurstParticles: Int = 320
+    private var currentMaxEmitPerEvent: Int = 12
     private let maxRainSplashes = 280
     private let maxRainRipples = 100
     private let maxGlassDroplets = 92
@@ -133,7 +134,7 @@ final class SnowWorld {
         guard let surface = surfaces[surfaceID], surface.isWindow else { return }
         let prevX = surface.xMin
         let prevY = surface.yLeft
-        let shed = surface.applyLiveDragPosition(newXMin: newXMin, newY: newY, dt: dt)
+        let shed = surface.applyLiveDragPosition(newXMin: newXMin, newY: newY, dt: dt, maxEmit: currentMaxEmitPerEvent)
 
         let dx = surface.xMin - prevX
         let dy = surface.yLeft - prevY
@@ -149,7 +150,8 @@ final class SnowWorld {
             let botShed = bottomSurface.applyLiveDragPosition(
                 newXMin: bottomSurface.xMin + dx,
                 newY: bottomSurface.yLeft + dy,
-                dt: dt
+                dt: dt,
+                maxEmit: currentMaxEmitPerEvent
             )
             if abs(dx) > 0.001 || abs(dy) > 0.001 {
                 applyWindowMotionToEntities(surface: bottomSurface, dx: dx, dy: dy, dt: dt)
@@ -167,6 +169,8 @@ final class SnowWorld {
         lockedWindowID: SurfaceID? = nil
     ) {
         let isFirstSync = surfaces.isEmpty
+        currentMaxBurstParticles = preferences.windowDropLimit.maxBurstParticles
+        currentMaxEmitPerEvent = preferences.windowDropLimit.maxEmitPerEvent
         var activeIDs = Set<SurfaceID>()
         var nextOrder: [SurfaceID] = []
 
@@ -198,7 +202,8 @@ final class SnowWorld {
                     with: ledge,
                     dt: dt,
                     maxDepth: maxDepth,
-                    skipPositionUpdate: isLocked
+                    skipPositionUpdate: isLocked,
+                    maxEmit: currentMaxEmitPerEvent
                 )
 
                 if !isLocked {
@@ -224,9 +229,10 @@ final class SnowWorld {
         }
 
         // Handle closed or switched-away windows: let their snow & glass droplets gently fall instead of vanishing abruptly!
+        let closedCap = preferences.windowDropLimit.closedWindowMaxParticles
         for (id, removedSurface) in surfaces where !activeIDs.contains(id) {
             if (removedSurface.isWindow || removedSurface.isWindowBottom || removedSurface.isWidget || removedSurface.isStageManager) && removedSurface.hasVisibleSnow {
-                let step = max(1, removedSurface.binCount / 22)
+                let step = max(1, removedSurface.binCount / max(1, closedCap))
                 for i in stride(from: 0, to: removedSurface.binCount, by: step) {
                     let h = removedSurface.heights[i]
                     if h > 1.2 {
@@ -351,6 +357,11 @@ final class SnowWorld {
     ) {
         let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 28.0)
         simTime += Double(dt)
+        currentMaxBurstParticles = preferences.windowDropLimit.maxBurstParticles
+        currentMaxEmitPerEvent = preferences.windowDropLimit.maxEmitPerEvent
+        if currentMaxBurstParticles < Int.max && burstParticles.count > currentMaxBurstParticles {
+            burstParticles.removeFirst(burstParticles.count - currentMaxBurstParticles)
+        }
         crunchSoundCooldown = max(0, crunchSoundCooldown - Double(dt))
         splashSoundCooldown = max(0, splashSoundCooldown - Double(dt))
 
@@ -638,6 +649,15 @@ final class SnowWorld {
         // Hit-test interactive hover target when not already dragging
         if grabbedTarget == nil {
             hoveredTarget = interactiveTarget(at: pt)
+            // When passive cursor-pushing is OFF, gently steady a rolling snowball on hover so grabbing is effortless!
+            if !preferences.cursorPushSnowballs,
+               case .snowball(let hoveredID) = hoveredTarget,
+               let ball = snowballs.first(where: { $0.id == hoveredID }),
+               !ball.isGrabbed {
+                let hoverBrake = pow(0.06, dt)
+                ball.vx *= hoverBrake
+                if abs(ball.vx) < 8 { ball.vx = 0 }
+            }
         }
 
         // Decay sweep accumulator slowly over time
@@ -649,21 +669,28 @@ final class SnowWorld {
         let speed = hypot(cursorVelocity.dx, cursorVelocity.dy)
         guard speed > 36 else { return }
 
-        // 1. Gently nudge resting snowballs & wobble snowmen when cursor brushes past them!
+        // 1. Passive snowball pushing (user-configurable via `cursorPushSnowballs` toggle!)
+        var pushedExistingSnowball = false
         if !isOptionScoopDragging {
-            for ball in snowballs where !ball.isGrabbed {
-                let dx = ball.x - pt.x
-                let dy = ball.y - pt.y
-                let dist = hypot(dx, dy)
-                let touchR = ball.radius + 14
-                if dist < touchR && dist > 0.1 {
-                    let pushStrength = min(1.0, (touchR - dist) / touchR)
-                    ball.vx += cursorVelocity.dx * pushStrength * 0.34
-                    if cursorVelocity.dy > 40 {
-                        ball.vy += min(180, cursorVelocity.dy * pushStrength * 0.18)
+            if preferences.cursorPushSnowballs {
+                for ball in snowballs where !ball.isGrabbed {
+                    let dx = ball.x - pt.x
+                    let dy = ball.y - pt.y
+                    let dist = hypot(dx, dy)
+                    let touchR = ball.radius + 20
+                    if dist < touchR && dist > 0.1 {
+                        let pushStrength = min(1.0, (touchR - dist) / touchR)
+                        ball.vx += cursorVelocity.dx * pushStrength * 0.42
+                        if cursorVelocity.dy > 55 {
+                            ball.vy += min(160, cursorVelocity.dy * pushStrength * 0.16)
+                        }
+                        ball.vx = max(-520, min(520, ball.vx))
+                        pushedExistingSnowball = true
                     }
-                    ball.vx = max(-520, min(520, ball.vx))
                 }
+            } else if case .snowball = hoveredTarget {
+                // Cursor is aiming over a snowball to grab it — keep it steady and do not carve snow behind it
+                pushedExistingSnowball = true
             }
 
             for man in snowmen where !man.isGrabbed {
@@ -741,9 +768,16 @@ final class SnowWorld {
             }
         }
 
+        // If cursor is already actively pushing a nearby snowball, let that ball cleanly roll & absorb snow
+        // instead of carving dents behind it or spawning duplicate balls!
+        if pushedExistingSnowball {
+            cursorSweepMass = max(0, cursorSweepMass - dt * 24.0)
+            return
+        }
+
         var totalSwept: CGFloat = 0
         var touchedSurface: SnowSurface?
-        let pushRadius: CGFloat = (isOptionScoopDragging || optionPressed || preferences.isPlayMode) ? 28.0 : 21.0
+        let pushRadius: CGFloat = (isOptionScoopDragging || optionPressed || preferences.isPlayMode) ? 26.0 : 20.0
 
         for surface in surfaces.values {
             let maxDepth = (surface.isWindow || surface.isWidget)
@@ -773,65 +807,51 @@ final class SnowWorld {
                 crunchSoundCooldown = 0.14
             }
 
-            // Track consistent horizontal sweep direction to organically roll a snowball!
+            // Track consistent horizontal sweep direction to organically curl a small seed snowball out of the drift!
             let dir: CGFloat = cursorVelocity.dx >= 0 ? 1 : -1
-            if abs(cursorVelocity.dx) > 55 {
+            if abs(cursorVelocity.dx) > 48 {
                 if cursorSweepDirection != 0 && cursorSweepDirection != dir {
-                    cursorSweepMass *= 0.45
+                    cursorSweepMass *= 0.40
                 }
                 cursorSweepDirection = dir
                 cursorSweepMass += totalSwept * (isOptionScoopDragging ? 1.85 : 1.0)
             }
 
-            // Threshold to roll a brand-new snowball out of the snowdrift!
-            let spawnThreshold: CGFloat = isOptionScoopDragging ? 12.0 : 24.0
-            let minInterval: TimeInterval = isOptionScoopDragging ? 0.35 : 0.85
+            // Curl a small, natural seed snowball smoothly out of the leading edge of your swipe
+            // (so it organically rolls forward and grows through the snowbank instead of popping in huge!)
+            let spawnThreshold: CGFloat = isOptionScoopDragging ? 9.0 : 14.0
+            let minInterval: TimeInterval = isOptionScoopDragging ? 0.35 : 0.75
             if cursorSweepMass >= spawnThreshold &&
                 (simTime - lastSnowballSpawnTime) >= minInterval &&
                 snowballs.count < maxSnowballs {
-                // Avoid spawning directly on top of an already-rolling nearby snowball
-                let hasNearbyBall = snowballs.contains { hypot($0.x - pt.x, $0.y - pt.y) < $0.radius + 26 }
+                let hasNearbyBall = snowballs.contains { hypot($0.x - pt.x, $0.y - pt.y) < $0.radius + 32 }
                 if !hasNearbyBall {
-                    let spawnX = max(surface.xMin + 6, min(surface.xMax - 6, pt.x + dir * 10))
-                    // Absorb ALL snow under the scooped zone so the snowball forms cleanly from the ground up
-                    // with a starting size matching the exact snow volume it gathered!
-                    let absorbedAtSpawn = surface.absorbPath(
-                        fromX: pt.x - dir * 12,
-                        toX: spawnX + dir * 12,
-                        contactHalfWidth: isOptionScoopDragging ? 24.0 : 20.0
+                    let spawnX = max(surface.xMin + 6, min(surface.xMax - 6, pt.x + dir * 12))
+                    let seedAbsorbed = surface.absorbPath(
+                        fromX: pt.x,
+                        toX: spawnX,
+                        contactHalfWidth: 9.0
                     )
-                    let gatheredMass = absorbedAtSpawn + cursorSweepMass * 0.65
-                    let baseMinR: CGFloat = isOptionScoopDragging ? 11.5 : 10.5
-                    let initialRadius = max(baseMinR, cbrt(max(0, gatheredMass) * 26.0))
+                    let seedMass = min(80.0, seedAbsorbed + cursorSweepMass * 0.45)
+                    let initialRadius = max(7.5, min(12.5, cbrt(max(0, seedMass) * 26.0)))
                     let baseLedgeY = surface.ledgeY(atWorldX: spawnX)
-                    let rollVX = max(-300, min(300, cursorVelocity.dx * 0.52))
+                    let rollVX = max(-340, min(340, cursorVelocity.dx * 0.62))
                     let ball = Snowball(
                         x: spawnX,
-                        y: baseLedgeY + initialRadius * 0.90,
+                        y: baseLedgeY + initialRadius * 0.92,
                         radius: initialRadius,
                         vx: rollVX,
-                        vy: 18
+                        vy: 0
                     )
+                    ball.spawnScale = 0.36
                     ball.attachedSurfaceID = surface.id
                     ball.isGrounded = true
-                    ball.triggerSquash(0.14)
+                    ball.triggerSquash(0.12)
                     snowballs.append(ball)
 
                     cursorSweepMass = 0
                     lastSnowballSpawnTime = simTime
                     audioDelegate?.playPop()
-
-                    for _ in 0..<6 {
-                        spawnBurst(
-                            x: spawnX + CGFloat.random(in: -initialRadius * 0.5...initialRadius * 0.5),
-                            y: baseLedgeY + initialRadius * 0.5,
-                            vx: rollVX * 0.35 + CGFloat.random(in: -55...55),
-                            vy: CGFloat.random(in: 30...95),
-                            radius: CGFloat.random(in: 2.0...4.2),
-                            life: CGFloat.random(in: 0.4...0.8),
-                            canDeposit: false
-                        )
-                    }
                 }
             }
         }
@@ -846,14 +866,14 @@ final class SnowWorld {
                 return .snowplow(plow.id)
             }
         }
-        // Check snowballs next
+        // Check snowballs next (generous 15pt margin + 24pt min radius so grabbing is effortless!)
         for ball in snowballs.reversed() {
-            if ball.contains(point: point, extraMargin: 7) {
+            if ball.contains(point: point, extraMargin: 15) {
                 return .snowball(ball.id)
             }
         }
         for man in snowmen.reversed() {
-            if man.contains(point: point, extraMargin: 6) {
+            if man.contains(point: point, extraMargin: 10) {
                 return .snowman(man.id)
             }
         }
@@ -941,8 +961,44 @@ final class SnowWorld {
             return true
         }
 
-        // Option-click or Play Mode click on snow -> actively scoop/roll snow!
+        // Option-click or Play Mode click on snow -> immediately scoop a small snowball right into your hand
+        // so dragging horizontally smoothly rolls & grows it along the snowbank in real time!
         if optionPressed || playMode {
+            if snowballs.count < maxSnowballs {
+                for id in orderedSurfaceIDs.reversed() {
+                    guard let surface = surfaces[id] else { continue }
+                    guard point.x >= surface.xMin - 8 && point.x <= surface.xMax + 8 else { continue }
+                    let cx = max(surface.xMin + 4, min(surface.xMax - 4, point.x))
+                    let h = surface.heightAt(worldX: cx)
+                    let ly = surface.ledgeY(atWorldX: cx)
+                    if h > 1.5 && point.y >= ly - 14 && point.y <= ly + h + 22 {
+                        let seedAbsorbed = surface.absorbPath(fromX: cx - 4, toX: cx + 4, contactHalfWidth: 10.0)
+                        let initR = max(7.5, min(12.5, cbrt(max(0, seedAbsorbed) * 26.0)))
+                        let ball = Snowball(
+                            x: cx,
+                            y: ly + initR * 0.92,
+                            radius: initR,
+                            vx: 0,
+                            vy: 0
+                        )
+                        ball.spawnScale = 0.42
+                        ball.isGrabbed = true
+                        ball.isGrounded = true
+                        ball.attachedSurfaceID = surface.id
+                        ball.triggerSquash(0.14)
+                        snowballs.append(ball)
+
+                        grabbedTarget = .snowball(ball.id)
+                        hoveredTarget = .snowball(ball.id)
+                        dragOffset = .zero
+                        lastDragPoint = point
+                        dragVelocity = .zero
+                        lastSnowballSpawnTime = simTime
+                        audioDelegate?.playSnowCrunch(intensity: 0.42)
+                        return true
+                    }
+                }
+            }
             isOptionScoopDragging = true
             lastDragPoint = point
             cursorSweepMass += 6.0
@@ -979,25 +1035,43 @@ final class SnowWorld {
             let dragStep = abs(ball.x - prevX)
             ball.rotation -= (ball.x - prevX) / max(ball.radius, 6.0)
 
-            // Absorb ALL snow cleanly along the dragged path when rolling across a snow surface
-            if dragStep > 0.25 {
-                let contactR = min(26.0, max(7.0, ball.radius * 0.65))
-                for surface in surfaces.values {
-                    guard ball.x + contactR >= surface.xMin && ball.x - contactR <= surface.xMax else { continue }
-                    let ly = surface.ledgeY(atWorldX: ball.x)
-                    let topY = surface.surfaceTopY(atWorldX: ball.x)
-                    let ballBottom = ball.y - ball.radius
-                    if ballBottom >= ly - 14 && ballBottom <= topY + 14 {
+            // When dragging horizontally along a snow surface, gently keep the snowball resting smoothly on the ledge
+            // and cleanly absorb all snow in its path! Pulling the cursor upward lifts the snowball cleanly into the air.
+            let contactR = min(56.0, max(6.5, ball.radius * 0.68))
+            var rollingOnSurface = false
+            for id in orderedSurfaceIDs.reversed() {
+                guard let surface = surfaces[id] else { continue }
+                guard ball.x + contactR >= surface.xMin && ball.x - contactR <= surface.xMax else { continue }
+                let ly = surface.ledgeY(atWorldX: ball.x)
+                let topY = surface.surfaceTopY(atWorldX: ball.x)
+                let ballBottom = ball.y - ball.radius
+                if ballBottom >= ly - 16 && ballBottom <= max(ly + 16, topY + 14) {
+                    // Gently glue bottom to the ledge while rolling horizontally (pulling cursor higher lifts it!)
+                    if targetY <= ly + ball.radius + max(18.0, topY - ly) {
+                        ball.y = max(clampRY, min(bounds.height - clampRY, ly + ball.radius * 0.92))
+                        ball.isGrounded = true
+                        ball.attachedSurfaceID = surface.id
+                        rollingOnSurface = true
+                    }
+                    if dragStep > 0.25 {
                         let absorbed = surface.absorbPath(fromX: prevX, toX: ball.x, contactHalfWidth: contactR)
                         if absorbed > 0.05 {
                             ball.grow(byMass: absorbed)
+                            if rollingOnSurface {
+                                ball.y = max(clampRY, min(bounds.height - clampRY, ly + ball.radius * 0.92))
+                            }
                             if crunchSoundCooldown <= 0 {
                                 audioDelegate?.playSnowCrunch(intensity: 0.45)
                                 crunchSoundCooldown = 0.13
                             }
                         }
                     }
+                    break
                 }
+            }
+            if !rollingOnSurface {
+                ball.isGrounded = false
+                ball.attachedSurfaceID = nil
             }
 
             // Compute live snap preview for effortless snowman building!
@@ -1249,7 +1323,7 @@ final class SnowWorld {
                 ball.rotation -= (ball.vx * dt) / max(ball.radius, 6.0)
 
                 if rollDist > 0.25 && abs(ball.vx) > 14 {
-                    let contactR = min(26.0, max(7.0, ball.radius * 0.65))
+                    let contactR = min(56.0, max(6.5, ball.radius * 0.68))
                     let absorbed = surface.absorbPath(
                         fromX: prevX,
                         toX: ball.x,
@@ -1524,23 +1598,26 @@ final class SnowWorld {
     // MARK: - Snowball Collisions, Breaking, & Snowman Assembly
 
     private func findSnapCandidate(for dragged: Snowball) -> SnapPreview? {
-        // 1. Check snapping onto a 2-tier snowman to make a classic 3-tier snowman!
-        for man in snowmen where man.tierCount == 2 && !man.isGrabbed {
-            let snapPt = man.topSnapPoint()
-            let dist = hypot(dragged.x - snapPt.x, dragged.y - snapPt.y)
-            let maxDist = man.headTier.radius + dragged.radius + 26
-            if dist <= maxDist && dragged.radius <= man.headTier.radius * 1.25 {
-                return SnapPreview(center: snapPt, radius: dragged.radius, isUpgradeToThreeTier: true)
-            }
-        }
-
-        // 2. Check snapping onto another resting snowball to form a 2-tier snowman!
+        // 1. Stack onto ANY existing snowman (unlimited tiers & unlimited sizes!)
         var bestPreview: SnapPreview?
         var bestDist: CGFloat = .greatestFiniteMagnitude
+
+        for man in snowmen where !man.isGrabbed {
+            let snapPt = CGPoint(x: man.x, y: man.y + man.headTier.centerOffsetY + (man.headTier.radius + dragged.radius) * 0.76)
+            let dist = hypot(dragged.x - snapPt.x, dragged.y - snapPt.y)
+            let maxDist = man.headTier.radius + dragged.radius + 30
+            if dist <= maxDist && dist < bestDist {
+                bestDist = dist
+                bestPreview = SnapPreview(center: snapPt, radius: dragged.radius, isUpgradeToThreeTier: true)
+            }
+        }
+        if bestPreview != nil { return bestPreview }
+
+        // 2. Stack onto ANY resting snowball to form a brand-new snowman!
         for other in snowballs where other.id != dragged.id && !other.isGrabbed {
-            let expectedY = other.y + (other.radius + dragged.radius) * 0.78
+            let expectedY = other.y + (other.radius + dragged.radius) * 0.76
             let dist = hypot(dragged.x - other.x, dragged.y - expectedY)
-            let maxDist = other.radius + dragged.radius + 24
+            let maxDist = other.radius + dragged.radius + 28
             if dist <= maxDist && dist < bestDist {
                 bestDist = dist
                 bestPreview = SnapPreview(
@@ -1557,27 +1634,32 @@ final class SnowWorld {
         guard ballIndex < snowballs.count else { return false }
         let ball = snowballs[ballIndex]
 
-        // 1. Upgrade existing 2-tier snowman -> 3-tier snowman
-        for man in snowmen where man.tierCount == 2 && !man.isGrabbed {
-            let snapPt = man.topSnapPoint()
+        // 1. Stack onto ANY existing snowman (no tier cap, no size cap!)
+        var bestMan: Snowman?
+        var bestManDist: CGFloat = .greatestFiniteMagnitude
+        for man in snowmen where !man.isGrabbed {
+            let snapPt = CGPoint(x: man.x, y: man.y + man.headTier.centerOffsetY + (man.headTier.radius + ball.radius) * 0.76)
             let dist = hypot(ball.x - snapPt.x, ball.y - snapPt.y)
-            if dist <= man.headTier.radius + ball.radius + 26 && ball.radius <= man.headTier.radius * 1.25 {
-                snowballs.remove(at: ballIndex)
-                man.addThirdTier(headRadius: ball.radius)
-                audioDelegate?.playSnowmanChime()
-                spawnCelebrationSparkles(at: CGPoint(x: man.x, y: man.y + man.totalHeight * 0.78), count: 16)
-                return true
+            if dist <= man.headTier.radius + ball.radius + 30 && dist < bestManDist {
+                bestManDist = dist
+                bestMan = man
             }
         }
+        if let man = bestMan {
+            snowballs.remove(at: ballIndex)
+            man.addTier(radius: ball.radius)
+            audioDelegate?.playSnowmanChime()
+            spawnCelebrationSparkles(at: CGPoint(x: man.x, y: man.y + man.totalHeight * 0.82), count: 16)
+            return true
+        }
 
-        // 2. Stack two snowballs -> brand new 2-tier snowman!
-        guard snowmen.count < maxSnowmen else { return false }
+        // 2. Stack two snowballs -> brand new snowman (no snowman count limit, exact sizes preserved!)
         var candidateIdx: Int?
         var bestDist: CGFloat = .greatestFiniteMagnitude
         for (idx, other) in snowballs.enumerated() where idx != ballIndex && !other.isGrabbed {
-            let expectedY = other.y + (other.radius + ball.radius) * 0.78
+            let expectedY = other.y + (other.radius + ball.radius) * 0.76
             let dist = hypot(ball.x - other.x, ball.y - expectedY)
-            if dist <= other.radius + ball.radius + 24 && dist < bestDist {
+            if dist <= other.radius + ball.radius + 28 && dist < bestDist {
                 bestDist = dist
                 candidateIdx = idx
             }
@@ -1588,7 +1670,7 @@ final class SnowWorld {
             let baseBall = other.y <= ball.y ? other : ball
             let topBall = other.y <= ball.y ? ball : other
 
-            let radii = [max(baseBall.radius, topBall.radius), min(baseBall.radius, topBall.radius)]
+            let radii = [baseBall.radius, topBall.radius]
             let snowman = Snowman(
                 x: baseBall.x,
                 y: baseBall.y - baseBall.radius * 0.9,
@@ -1645,10 +1727,9 @@ final class SnowWorld {
                         break
                     }
 
-                    // Gentle vertical landing on top of another resting snowball -> Auto-build snowman!
+                    // Gentle vertical landing on top of another resting snowball -> Auto-build snowman (unlimited count & sizes!)
                     let verticalStack = abs(dy) > abs(dx) * 0.85
-                    if verticalStack && relSpeed < 220 && a.mergeCooldown <= 0 && b.mergeCooldown <= 0 &&
-                        (snowmen.count + newlyCreatedSnowmen.count) < maxSnowmen {
+                    if verticalStack && relSpeed < 220 && a.mergeCooldown <= 0 && b.mergeCooldown <= 0 {
                         let lower = a.y < b.y ? a : b
                         let upper = a.y < b.y ? b : a
                         if lower.isGrounded {
@@ -1657,7 +1738,7 @@ final class SnowWorld {
                             let man = Snowman(
                                 x: lower.x,
                                 y: lower.y - lower.radius * 0.9,
-                                tierRadii: [max(lower.radius, upper.radius), min(lower.radius, upper.radius)],
+                                tierRadii: [lower.radius, upper.radius],
                                 attachedSurfaceID: lower.attachedSurfaceID
                             )
                             man.isGrounded = true
@@ -1695,16 +1776,15 @@ final class SnowWorld {
             for man in snowmen where !man.isGrabbed && !menToRemove.contains(man.id) {
                 let speed = hypot(ball.vx, ball.vy)
 
-                // Check gentle drop onto head of 2-tier snowman -> upgrade to 3-tier!
-                if man.tierCount == 2 && speed < 230 && ball.mergeCooldown <= 0 {
-                    let topPt = man.topSnapPoint()
-                    if hypot(ball.x - topPt.x, ball.y - topPt.y) < man.headTier.radius + ball.radius + 10 &&
-                        ball.y > man.y + man.headTier.centerOffsetY &&
-                        ball.radius <= man.headTier.radius * 1.25 {
+                // Check gentle drop onto head of ANY existing snowman -> stack another tier (unlimited tiers & sizes!)
+                if speed < 230 && ball.mergeCooldown <= 0 {
+                    let topPt = CGPoint(x: man.x, y: man.y + man.headTier.centerOffsetY + (man.headTier.radius + ball.radius) * 0.76)
+                    if hypot(ball.x - topPt.x, ball.y - topPt.y) < man.headTier.radius + ball.radius + 14 &&
+                        ball.y > man.y + man.headTier.centerOffsetY {
                         ballsToRemove.insert(ball.id)
-                        man.addThirdTier(headRadius: ball.radius)
+                        man.addTier(radius: ball.radius)
                         audioDelegate?.playSnowmanChime()
-                        spawnCelebrationSparkles(at: CGPoint(x: man.x, y: man.y + man.totalHeight * 0.78), count: 16)
+                        spawnCelebrationSparkles(at: CGPoint(x: man.x, y: man.y + man.totalHeight * 0.82), count: 16)
                         break
                     }
                 }
@@ -2373,7 +2453,7 @@ final class SnowWorld {
         life: CGFloat,
         canDeposit: Bool
     ) {
-        if burstParticles.count >= maxBurstParticles {
+        if currentMaxBurstParticles < Int.max && burstParticles.count >= currentMaxBurstParticles {
             burstParticles.removeFirst()
         }
         burstParticles.append(BurstParticle(

@@ -140,19 +140,11 @@ final class Snowman: Identifiable {
     }
 
     static func layoutTiers(radii: [CGFloat]) -> [SnowmanTier] {
-        // Ensure descending graceful snowman proportions (clamped nicely so it always looks cute)
-        let sorted = radii.sorted(by: >)
+        // Preserve the EXACT stacked order and EXACT snowball radii with zero size or tier limits!
         var result: [SnowmanTier] = []
         var cursorY: CGFloat = 0
-        for (idx, rawR) in sorted.enumerated() {
-            var r = rawR
-            if idx > 0 {
-                let prevR = result[idx - 1].radius
-                // Keep upper tier pleasantly proportioned relative to the lower tier
-                r = min(r, prevR * 0.86)
-                r = max(r, prevR * 0.52)
-                r = max(9.5, r)
-            }
+        for (idx, rawR) in radii.enumerated() {
+            let r = max(6.0, rawR)
             if idx == 0 {
                 cursorY = r * 0.92 // slight sink into snow
             } else {
@@ -164,15 +156,14 @@ final class Snowman: Identifiable {
         return result
     }
 
-    /// Upgrade a 2-tier snowman into a 3-tier snowman when a 3rd snowball is stacked on top!
-    func addThirdTier(headRadius: CGFloat) {
-        guard tiers.count == 2 else { return }
+    /// Stack another snowball on top of this snowman (unlimited tiers & unlimited sizes!)
+    func addTier(radius: CGFloat) {
         var radii = tiers.map { $0.radius }
-        radii.append(headRadius)
+        radii.append(radius)
         tiers = Self.layoutTiers(radii: radii)
-        popScale = 0.84
-        popScaleVel = 4.2
-        wobbleVel += CGFloat.random(in: -2.2...2.2)
+        popScale = 0.86
+        popScaleVel = 4.0
+        wobbleVel += CGFloat.random(in: -2.0...2.0)
     }
 
     func cycleAppearance() {

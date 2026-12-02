@@ -27,6 +27,14 @@ public enum SnowDepthPreset
     Deep = 2
 }
 
+public enum WindowDropLimitPreset
+{
+    Low = 0,
+    Normal = 1,
+    High = 2,
+    Unlimited = 3
+}
+
 public static class SnowEnumExtensions
 {
     public static string Label(this SnowIntensity intensity) => intensity.Label(WeatherMode.Snow);
@@ -122,6 +130,42 @@ public static class SnowEnumExtensions
         SnowDepthPreset.Deep => 50,
         _ => 32
     };
+
+    public static string Label(this WindowDropLimitPreset preset) => preset switch
+    {
+        WindowDropLimitPreset.Low => "적게",
+        WindowDropLimitPreset.Normal => "보통",
+        WindowDropLimitPreset.High => "많이",
+        WindowDropLimitPreset.Unlimited => "무제한",
+        _ => "보통"
+    };
+
+    public static int MaxBurstParticles(this WindowDropLimitPreset preset) => preset switch
+    {
+        WindowDropLimitPreset.Low => 100,
+        WindowDropLimitPreset.Normal => 320,
+        WindowDropLimitPreset.High => 900,
+        WindowDropLimitPreset.Unlimited => int.MaxValue,
+        _ => 320
+    };
+
+    public static int MaxEmitPerEvent(this WindowDropLimitPreset preset) => preset switch
+    {
+        WindowDropLimitPreset.Low => 5,
+        WindowDropLimitPreset.Normal => 12,
+        WindowDropLimitPreset.High => 28,
+        WindowDropLimitPreset.Unlimited => 120,
+        _ => 12
+    };
+
+    public static int ClosedWindowMaxParticles(this WindowDropLimitPreset preset) => preset switch
+    {
+        WindowDropLimitPreset.Low => 10,
+        WindowDropLimitPreset.Normal => 24,
+        WindowDropLimitPreset.High => 60,
+        WindowDropLimitPreset.Unlimited => 400,
+        _ => 24
+    };
 }
 
 public sealed class SnowPreferences : INotifyPropertyChanged
@@ -132,9 +176,11 @@ public sealed class SnowPreferences : INotifyPropertyChanged
         public bool LightningEnabled { get; set; } = true;
         public bool BehindWindows { get; set; }
         public bool AccumulateOnWindowBottoms { get; set; } = true;
+        public bool CursorPushSnowballs { get; set; } = false;
         public SnowIntensity Intensity { get; set; } = SnowIntensity.Medium;
         public double WindStrength { get; set; } = 0.12;
         public SnowDepthPreset MaxSnowDepth { get; set; } = SnowDepthPreset.Normal;
+        public WindowDropLimitPreset WindowDropLimit { get; set; } = WindowDropLimitPreset.Normal;
         public bool SoundEnabled { get; set; } = true;
         public double SoundVolume { get; set; } = 0.25;
         public bool AutoPauseFullScreen { get; set; } = true;
@@ -158,9 +204,11 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     private bool _lightningEnabled = true;
     private bool _behindWindows;
     private bool _accumulateOnWindowBottoms = true;
+    private bool _cursorPushSnowballs = false;
     private SnowIntensity _intensity = SnowIntensity.Medium;
     private double _windStrength = 0.12;
     private SnowDepthPreset _maxSnowDepth = SnowDepthPreset.Normal;
+    private WindowDropLimitPreset _windowDropLimit = WindowDropLimitPreset.Normal;
     private bool _soundEnabled = true;
     private double _soundVolume = 0.25;
     private bool _autoPauseFullScreen = true;
@@ -226,6 +274,12 @@ public sealed class SnowPreferences : INotifyPropertyChanged
         set => SetField(ref _accumulateOnWindowBottoms, value, persist: true);
     }
 
+    public bool CursorPushSnowballs
+    {
+        get => _cursorPushSnowballs;
+        set => SetField(ref _cursorPushSnowballs, value, persist: true);
+    }
+
     public SnowIntensity Intensity
     {
         get => _intensity;
@@ -242,6 +296,12 @@ public sealed class SnowPreferences : INotifyPropertyChanged
     {
         get => _maxSnowDepth;
         set => SetField(ref _maxSnowDepth, value, persist: true);
+    }
+
+    public WindowDropLimitPreset WindowDropLimit
+    {
+        get => _windowDropLimit;
+        set => SetField(ref _windowDropLimit, value, persist: true);
     }
 
     public bool SoundEnabled
@@ -323,9 +383,11 @@ public sealed class SnowPreferences : INotifyPropertyChanged
             _lightningEnabled = data.LightningEnabled;
             _behindWindows = data.BehindWindows;
             _accumulateOnWindowBottoms = data.AccumulateOnWindowBottoms;
+            _cursorPushSnowballs = data.CursorPushSnowballs;
             _intensity = data.Intensity;
             _windStrength = Math.Clamp(data.WindStrength, -1.0, 1.0);
             _maxSnowDepth = data.MaxSnowDepth;
+            _windowDropLimit = data.WindowDropLimit;
             _soundEnabled = data.SoundEnabled;
             _soundVolume = Math.Clamp(data.SoundVolume, 0.0, 1.0);
             _autoPauseFullScreen = data.AutoPauseFullScreen;
@@ -349,9 +411,11 @@ public sealed class SnowPreferences : INotifyPropertyChanged
                 LightningEnabled = _lightningEnabled,
                 BehindWindows = _behindWindows,
                 AccumulateOnWindowBottoms = _accumulateOnWindowBottoms,
+                CursorPushSnowballs = _cursorPushSnowballs,
                 Intensity = _intensity,
                 WindStrength = _windStrength,
                 MaxSnowDepth = _maxSnowDepth,
+                WindowDropLimit = _windowDropLimit,
                 SoundEnabled = _soundEnabled,
                 SoundVolume = _soundVolume,
                 AutoPauseFullScreen = _autoPauseFullScreen,

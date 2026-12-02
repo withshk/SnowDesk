@@ -194,6 +194,24 @@ struct ControlPopoverView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("창 낙하 눈 개수")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                        Text(preferences.windowDropLimit.rawValue)
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    Picker("", selection: $preferences.windowDropLimit) {
+                        ForEach(WindowDropLimitPreset.allCases) { preset in
+                            Text(preset.rawValue).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
             }
         }
     }
@@ -310,6 +328,11 @@ struct ControlPopoverView: View {
                     .toggleStyle(.checkbox)
                     .disabled(preferences.behindWindows)
                     .help("열린 창 하단 테두리에도 눈이 쌓이고 양 끝에서 자연스럽게 흘러내립니다")
+
+                Toggle("커서로 눈덩이 밀어 굴리기", isOn: $preferences.cursorPushSnowballs)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.checkbox)
+                    .help("켜면 커서만 스쳐도 눈덩이가 굴러가고, 끄면 커서를 올릴 때 멈춰서 클릭으로 잡기 쉬워집니다")
             }
 
             Toggle("전체화면 앱 실행 시 자동 절전", isOn: $preferences.autoPauseFullScreen)

@@ -27,6 +27,8 @@ final class Snowball: Identifiable {
     /// Subtle bounce scale when spawned or landing
     var squashY: CGFloat = 1.0
     var squashVel: CGFloat = 0.0
+    /// Smooth visual emerge scale (0.35 -> 1.0) so newly rolled snowballs swell naturally out of the snowdrift
+    var spawnScale: CGFloat = 1.0
 
     /// Subtle interior texture speckles that spin as the snowball rolls
     let speckles: [SnowballSpeckle]
@@ -34,7 +36,7 @@ final class Snowball: Identifiable {
     /// Cooldown preventing newly spawned ball from immediately merging
     var mergeCooldown: CGFloat = 0.25
 
-    static let minRadius: CGFloat = 9.0
+    static let minRadius: CGFloat = 6.0
 
     init(x: CGFloat, y: CGFloat, radius: CGFloat, vx: CGFloat = 0, vy: CGFloat = 0) {
         self.x = x
@@ -52,10 +54,10 @@ final class Snowball: Identifiable {
         }
     }
 
-    func contains(point: CGPoint, extraMargin: CGFloat = 8.0) -> Bool {
+    func contains(point: CGPoint, extraMargin: CGFloat = 14.0) -> Bool {
         let dx = point.x - x
         let dy = point.y - y
-        let hitR = radius + extraMargin
+        let hitR = max(radius + extraMargin, 24.0)
         return dx * dx + dy * dy <= hitR * hitR
     }
 
@@ -79,5 +81,9 @@ final class Snowball: Identifiable {
         let force = (1.0 - squashY) * k - squashVel * damping
         squashVel += force * dt
         squashY += squashVel * dt
+        if spawnScale < 0.999 {
+            spawnScale += (1.0 - spawnScale) * min(1.0, dt * 15.0)
+            if spawnScale > 0.996 { spawnScale = 1.0 }
+        }
     }
 }

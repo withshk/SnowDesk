@@ -94,20 +94,14 @@ public sealed class Snowman
 
     public static List<SnowmanTier> LayoutTiers(IEnumerable<double> radii)
     {
-        var sorted = radii.OrderByDescending(r => r).ToList();
-        var result = new List<SnowmanTier>(sorted.Count);
+        // Preserve the EXACT stacked order and EXACT snowball radii with zero size or tier limits!
+        var list = radii.ToList();
+        var result = new List<SnowmanTier>(list.Count);
         double cursorY = 0;
 
-        for (int i = 0; i < sorted.Count; i++)
+        for (int i = 0; i < list.Count; i++)
         {
-            double r = sorted[i];
-            if (i > 0)
-            {
-                double prevR = result[i - 1].Radius;
-                r = Math.Min(r, prevR * 0.86);
-                r = Math.Max(r, prevR * 0.52);
-                r = Math.Max(9.5, r);
-            }
+            double r = Math.Max(6.0, list[i]);
             if (i == 0)
                 cursorY = r * 0.92;
             else
@@ -118,14 +112,13 @@ public sealed class Snowman
         return result;
     }
 
-    public void AddThirdTier(double headRadius, Random rng)
+    public void AddTier(double radius, Random rng)
     {
-        if (Tiers.Count != 2) return;
-        var radii = Tiers.Select(t => t.Radius).Append(headRadius);
+        var radii = Tiers.Select(t => t.Radius).Append(radius);
         Tiers = LayoutTiers(radii);
-        PopScale = 0.84;
-        PopScaleVel = 4.2;
-        WobbleVel += rng.NextDouble() * 4.4 - 2.2;
+        PopScale = 0.86;
+        PopScaleVel = 4.0;
+        WobbleVel += rng.NextDouble() * 4.0 - 2.0;
     }
 
     public void CycleAppearance(Random rng)

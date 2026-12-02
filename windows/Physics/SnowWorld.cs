@@ -38,7 +38,8 @@ public sealed class SnowWorld
     private const int MaxSnowballs = 24;
     private const int MaxSnowmen = 10;
     private const int MaxSnowplows = 4;
-    private const int MaxBurstParticles = 280;
+    private int _currentMaxBurstParticles = 320;
+    private int _currentMaxEmitPerEvent = 12;
     private const int MaxRainSplashes = 260;
     private const int MaxRainRipples = 96;
     private const int MaxGlassDroplets = 90;
@@ -140,6 +141,8 @@ public sealed class SnowWorld
     public void SyncSurfaces(List<TrackedLedge> ledges, double dt, SnowPreferences prefs)
     {
         bool isFirst = Surfaces.Count == 0;
+        _currentMaxBurstParticles = prefs.WindowDropLimit.MaxBurstParticles();
+        _currentMaxEmitPerEvent = prefs.WindowDropLimit.MaxEmitPerEvent();
         var activeIds = new HashSet<SurfaceID>();
         OrderedSurfaceIds.Clear();
 
@@ -155,7 +158,7 @@ public sealed class SnowWorld
             {
                 double prevX = existing.XMin;
                 double prevY = existing.Y;
-                var shed = existing.Sync(ledge, dt, maxDepth, _rng);
+                var shed = existing.Sync(ledge, dt, maxDepth, _rng, _currentMaxEmitPerEvent);
 
                 double dx = existing.XMin - prevX;
                 double dy = existing.Y - prevY;
@@ -182,12 +185,13 @@ public sealed class SnowWorld
             if (!activeIds.Contains(kv.Key)) toRemove.Add(kv.Key);
         }
 
+        int closedCap = prefs.WindowDropLimit.ClosedWindowMaxParticles();
         foreach (var id in toRemove)
         {
             var removed = Surfaces[id];
             if ((removed.IsWindow || removed.IsWindowBottom) && removed.HasVisibleSnow)
             {
-                int step = Math.Max(1, removed.BinCount / 22);
+                int step = Math.Max(1, removed.BinCount / Math.Max(1, closedCap));
                 for (int i = 0; i < removed.BinCount; i += step)
                 {
                     double h = removed.Heights[i];
@@ -319,6 +323,10 @@ public sealed class SnowWorld
     {
         double dt = Math.Clamp(rawDt, 1.0 / 240.0, 1.0 / 28.0);
         _simTime += dt;
+        _currentMaxBurstParticles = prefs.WindowDropLimit.MaxBurstParticles();
+        _currentMaxEmitPerEvent = prefs.WindowDropLimit.MaxEmitPerEvent();
+        if (_currentMaxBurstParticles < int.MaxValue && BurstParticles.Count > _currentMaxBurstParticles)
+            BurstParticles.RemoveRange(0, BurstParticles.Count - _currentMaxBurstParticles);
         _crunchCooldown = Math.Max(0, _crunchCooldown - dt);
         _splashCooldown = Math.Max(0, _splashCooldown - dt);
 
@@ -541,7 +549,18 @@ public sealed class SnowWorld
         _lastCursorPoint = pt;
 
         if (!GrabbedTarget.HasValue)
+        {
             HoveredTarget = FindInteractiveTarget(pt);
+            if (!prefs.CursorPushSnowballs && HoveredTarget is { Kind: TargetKind.Snowball } hoveredBall)
+            {
+                var hb = Snowballs.FirstOrDefault(b => b.Id == hoveredBall.Id);
+                if (hb != null && !hb.IsGrabbed)
+                {
+                    hb.Vx *= Math.Pow(0.06, dt);
+                    if (Math.Abs(hb.Vx) < 8) hb.Vx = 0;
+                }
+            }
+        }
 
         _cursorSweepMass = Math.Max(0, _cursorSweepMass - dt * 11.0);
         if (GrabbedTarget.HasValue) return;
@@ -549,22 +568,31 @@ public sealed class SnowWorld
         double speed = Hypot(_cursorVelocity.X, _cursorVelocity.Y);
         if (speed <= 36) return;
 
+        bool pushedExistingSnowball = false;
         if (!IsAltScoopDragging)
         {
-            foreach (var ball in Snowballs)
+            if (prefs.CursorPushSnowballs)
             {
-                if (ball.IsGrabbed) continue;
-                double dx = ball.X - pt.X;
-                double dy = ball.Y - pt.Y;
-                double dist = Hypot(dx, dy);
-                double touchR = ball.Radius + 14;
-                if (dist < touchR && dist > 0.1)
+                foreach (var ball in Snowballs)
                 {
-                    double str = Math.Min(1.0, (touchR - dist) / touchR);
-                    ball.Vx = Math.Clamp(ball.Vx + _cursorVelocity.X * str * 0.34, -520, 520);
-                    if (_cursorVelocity.Y > 40)
-                        ball.Vy += Math.Min(180, _cursorVelocity.Y * str * 0.18);
+                    if (ball.IsGrabbed) continue;
+                    double dx = ball.X - pt.X;
+                    double dy = ball.Y - pt.Y;
+                    double dist = Hypot(dx, dy);
+                    double touchR = ball.Radius + 20;
+                    if (dist < touchR && dist > 0.1)
+                    {
+                        double str = Math.Min(1.0, (touchR - dist) / touchR);
+                        ball.Vx = Math.Clamp(ball.Vx + _cursorVelocity.X * str * 0.42, -520, 520);
+                        if (_cursorVelocity.Y > 55)
+                            ball.Vy += Math.Min(160, _cursorVelocity.Y * str * 0.16);
+                        pushedExistingSnowball = true;
+                    }
                 }
+            }
+            else if (HoveredTarget is { Kind: TargetKind.Snowball })
+            {
+                pushedExistingSnowball = true;
             }
 
             foreach (var man in Snowmen)
@@ -652,9 +680,15 @@ public sealed class SnowWorld
             }
         }
 
+        if (pushedExistingSnowball)
+        {
+            _cursorSweepMass = Math.Max(0, _cursorSweepMass - dt * 24.0);
+            return;
+        }
+
         double totalSwept = 0;
         SnowSurface? touched = null;
-        double pushRadius = (IsAltScoopDragging || altPressed || prefs.IsPlayMode) ? 28.0 : 21.0;
+        double pushRadius = (IsAltScoopDragging || altPressed || prefs.IsPlayMode) ? 26.0 : 20.0;
 
         foreach (var surface in Surfaces.Values)
         {
@@ -680,59 +714,41 @@ public sealed class SnowWorld
             }
 
             double dir = _cursorVelocity.X >= 0 ? 1.0 : -1.0;
-            if (Math.Abs(_cursorVelocity.X) > 55)
+            if (Math.Abs(_cursorVelocity.X) > 48)
             {
                 if (_cursorSweepDirection != 0 && _cursorSweepDirection != dir)
-                    _cursorSweepMass *= 0.45;
+                    _cursorSweepMass *= 0.40;
                 _cursorSweepDirection = dir;
                 _cursorSweepMass += totalSwept * (IsAltScoopDragging ? 1.85 : 1.0);
             }
 
-            double threshold = IsAltScoopDragging ? 12.0 : 24.0;
-            double minInterval = IsAltScoopDragging ? 0.35 : 0.85;
+            double threshold = IsAltScoopDragging ? 9.0 : 14.0;
+            double minInterval = IsAltScoopDragging ? 0.35 : 0.75;
             if (_cursorSweepMass >= threshold &&
                 (_simTime - _lastSnowballSpawnTime) >= minInterval &&
                 Snowballs.Count < MaxSnowballs)
             {
-                bool hasNearby = Snowballs.Any(b => Hypot(b.X - pt.X, b.Y - pt.Y) < b.Radius + 26);
+                bool hasNearby = Snowballs.Any(b => Hypot(b.X - pt.X, b.Y - pt.Y) < b.Radius + 32);
                 if (!hasNearby)
                 {
-                    double spawnX = Math.Clamp(pt.X + dir * 10, touched.XMin + 6, Math.Max(touched.XMin + 6, touched.XMax - 6));
-                    // Absorb ALL snow under the scooped zone so the snowball forms cleanly from the ground up
-                    double absorbedAtSpawn = touched.AbsorbPath(
-                        pt.X - dir * 12,
-                        spawnX + dir * 12,
-                        IsAltScoopDragging ? 24.0 : 20.0
-                    );
-                    double gatheredMass = absorbedAtSpawn + _cursorSweepMass * 0.65;
-                    double baseMinR = IsAltScoopDragging ? 11.5 : 10.5;
-                    double initR = Math.Max(baseMinR, Math.Cbrt(Math.Max(0, gatheredMass) * 26.0));
+                    double spawnX = Math.Clamp(pt.X + dir * 12, touched.XMin + 6, Math.Max(touched.XMin + 6, touched.XMax - 6));
+                    double seedAbsorbed = touched.AbsorbPath(pt.X, spawnX, 9.0);
+                    double seedMass = Math.Min(80.0, seedAbsorbed + _cursorSweepMass * 0.45);
+                    double initR = Math.Clamp(Math.Cbrt(Math.Max(0, seedMass) * 26.0), 7.5, 12.5);
                     double baseLedgeY = touched.Y;
-                    double rollVx = Math.Clamp(_cursorVelocity.X * 0.52, -300, 300);
-                    var ball = new Snowball(spawnX, baseLedgeY + initR * 0.90, initR, rollVx, 18, _rng)
+                    double rollVx = Math.Clamp(_cursorVelocity.X * 0.62, -340, 340);
+                    var ball = new Snowball(spawnX, baseLedgeY + initR * 0.92, initR, rollVx, 0, _rng)
                     {
+                        SpawnScale = 0.36,
                         AttachedSurfaceId = touched.Id,
                         IsGrounded = true
                     };
-                    ball.TriggerSquash(0.14);
+                    ball.TriggerSquash(0.12);
                     Snowballs.Add(ball);
 
                     _cursorSweepMass = 0;
                     _lastSnowballSpawnTime = _simTime;
                     Audio?.PlayPop();
-
-                    for (int i = 0; i < 6; i++)
-                    {
-                        SpawnBurst(
-                            spawnX + (_rng.NextDouble() * 2 - 1) * initR * 0.5,
-                            baseLedgeY + initR * 0.5,
-                            rollVx * 0.35 + (_rng.NextDouble() * 110 - 55),
-                            30 + _rng.NextDouble() * 65,
-                            2.0 + _rng.NextDouble() * 2.2,
-                            0.4 + _rng.NextDouble() * 0.4,
-                            canDeposit: false
-                        );
-                    }
                 }
             }
         }
@@ -745,11 +761,11 @@ public sealed class SnowWorld
                 return new InteractiveTarget(TargetKind.Snowplow, Snowplows[i].Id);
 
         for (int i = Snowballs.Count - 1; i >= 0; i--)
-            if (Snowballs[i].Contains(point, 7))
+            if (Snowballs[i].Contains(point, 15))
                 return new InteractiveTarget(TargetKind.Snowball, Snowballs[i].Id);
 
         for (int i = Snowmen.Count - 1; i >= 0; i--)
-            if (Snowmen[i].Contains(point, 6))
+            if (Snowmen[i].Contains(point, 10))
                 return new InteractiveTarget(TargetKind.Snowman, Snowmen[i].Id);
 
         return null;
@@ -847,6 +863,41 @@ public sealed class SnowWorld
 
         if (altPressed || playMode)
         {
+            if (Snowballs.Count < MaxSnowballs)
+            {
+                for (int s = OrderedSurfaceIds.Count - 1; s >= 0; s--)
+                {
+                    if (!Surfaces.TryGetValue(OrderedSurfaceIds[s], out var surface)) continue;
+                    if (point.X < surface.XMin - 8 || point.X > surface.XMax + 8) continue;
+                    double cx = Math.Clamp(point.X, surface.XMin + 4, Math.Max(surface.XMin + 4, surface.XMax - 4));
+                    double h = surface.HeightAt(cx);
+                    double ly = surface.Y;
+                    if (h > 1.5 && point.Y >= ly - 14 && point.Y <= ly + h + 22)
+                    {
+                        double seedAbsorbed = surface.AbsorbPath(cx - 4, cx + 4, 10.0);
+                        double initR = Math.Clamp(Math.Cbrt(Math.Max(0, seedAbsorbed) * 26.0), 7.5, 12.5);
+                        var ball = new Snowball(cx, ly + initR * 0.92, initR, 0, 0, _rng)
+                        {
+                            SpawnScale = 0.42,
+                            IsGrabbed = true,
+                            IsGrounded = true,
+                            AttachedSurfaceId = surface.Id
+                        };
+                        ball.TriggerSquash(0.14);
+                        Snowballs.Add(ball);
+
+                        var t = new InteractiveTarget(TargetKind.Snowball, ball.Id);
+                        GrabbedTarget = t;
+                        HoveredTarget = t;
+                        _dragOffset = default;
+                        _lastDragPoint = point;
+                        _dragVelocity = default;
+                        _lastSnowballSpawnTime = _simTime;
+                        Audio?.PlaySnowCrunch(0.42f);
+                        return true;
+                    }
+                }
+            }
             IsAltScoopDragging = true;
             _lastDragPoint = point;
             _cursorSweepMass += 6.0;
@@ -874,28 +925,41 @@ public sealed class SnowWorld
             var ball = Snowballs.FirstOrDefault(b => b.Id == GrabbedTarget.Value.Id);
             if (ball == null) return;
             double prevX = ball.X;
+            double targetX = point.X + _dragOffset.X;
+            double targetY = point.Y + _dragOffset.Y;
             double clampRX = Math.Min(ball.Radius, Bounds.Width * 0.48);
             double clampRY = Math.Min(ball.Radius, Bounds.Height * 0.48);
-            ball.X = Math.Clamp(point.X + _dragOffset.X, clampRX, Bounds.Width - clampRX);
-            ball.Y = Math.Clamp(point.Y + _dragOffset.Y, clampRY, Bounds.Height - clampRY);
+            ball.X = Math.Clamp(targetX, clampRX, Bounds.Width - clampRX);
+            ball.Y = Math.Clamp(targetY, clampRY, Bounds.Height - clampRY);
             double dragStep = Math.Abs(ball.X - prevX);
             ball.Rotation -= (ball.X - prevX) / Math.Max(ball.Radius, 6.0);
 
-            if (dragStep > 0.25)
+            double contactR = Math.Min(56.0, Math.Max(6.5, ball.Radius * 0.68));
+            bool rollingOnSurface = false;
+            for (int s = OrderedSurfaceIds.Count - 1; s >= 0; s--)
             {
-                double contactR = Math.Min(26.0, Math.Max(7.0, ball.Radius * 0.65));
-                foreach (var surface in Surfaces.Values)
+                if (!Surfaces.TryGetValue(OrderedSurfaceIds[s], out var surface)) continue;
+                if (ball.X + contactR < surface.XMin || ball.X - contactR > surface.XMax) continue;
+                double ly = surface.Y;
+                double topY = surface.SurfaceTopY(ball.X);
+                double ballBottom = ball.Y - ball.Radius;
+                if (ballBottom >= ly - 16 && ballBottom <= Math.Max(ly + 16, topY + 14))
                 {
-                    if (ball.X + contactR < surface.XMin || ball.X - contactR > surface.XMax) continue;
-                    double ly = surface.Y;
-                    double topY = surface.SurfaceTopY(ball.X);
-                    double ballBottom = ball.Y - ball.Radius;
-                    if (ballBottom >= ly - 14 && ballBottom <= topY + 14)
+                    if (targetY <= ly + ball.Radius + Math.Max(18.0, topY - ly))
+                    {
+                        ball.Y = Math.Clamp(ly + ball.Radius * 0.92, clampRY, Bounds.Height - clampRY);
+                        ball.IsGrounded = true;
+                        ball.AttachedSurfaceId = surface.Id;
+                        rollingOnSurface = true;
+                    }
+                    if (dragStep > 0.25)
                     {
                         double absorbed = surface.AbsorbPath(prevX, ball.X, contactR);
                         if (absorbed > 0.05)
                         {
                             ball.Grow(absorbed);
+                            if (rollingOnSurface)
+                                ball.Y = Math.Clamp(ly + ball.Radius * 0.92, clampRY, Bounds.Height - clampRY);
                             if (_crunchCooldown <= 0)
                             {
                                 Audio?.PlaySnowCrunch(0.45f);
@@ -903,7 +967,13 @@ public sealed class SnowWorld
                             }
                         }
                     }
+                    break;
                 }
+            }
+            if (!rollingOnSurface)
+            {
+                ball.IsGrounded = false;
+                ball.AttachedSurfaceId = null;
             }
 
             SnapPreview = FindSnapCandidate(ball);
@@ -1153,7 +1223,7 @@ public sealed class SnowWorld
 
                 if (rollDist > 0.25 && Math.Abs(ball.Vx) > 14)
                 {
-                    double contactR = Math.Min(26.0, Math.Max(7.0, ball.Radius * 0.65));
+                    double contactR = Math.Min(56.0, Math.Max(6.5, ball.Radius * 0.68));
                     double absorbed = landed.AbsorbPath(prevX, ball.X, contactR);
                     if (absorbed > 0.05)
                     {
@@ -1443,23 +1513,28 @@ public sealed class SnowWorld
 
     private SnapPreview? FindSnapCandidate(Snowball dragged)
     {
-        foreach (var man in Snowmen)
-        {
-            if (man.TierCount != 2 || man.IsGrabbed) continue;
-            var snapPt = man.TopSnapPoint();
-            double dist = Hypot(dragged.X - snapPt.X, dragged.Y - snapPt.Y);
-            if (dist <= man.HeadTier.Radius + dragged.Radius + 26 && dragged.Radius <= man.HeadTier.Radius * 1.25)
-                return new SnapPreview(snapPt, dragged.Radius, IsUpgradeToThreeTier: true);
-        }
-
         SnapPreview? best = null;
         double bestDist = double.PositiveInfinity;
+
+        foreach (var man in Snowmen)
+        {
+            if (man.IsGrabbed) continue;
+            var snapPt = new Point(man.X, man.Y + man.HeadTier.CenterOffsetY + (man.HeadTier.Radius + dragged.Radius) * 0.76);
+            double dist = Hypot(dragged.X - snapPt.X, dragged.Y - snapPt.Y);
+            if (dist <= man.HeadTier.Radius + dragged.Radius + 30 && dist < bestDist)
+            {
+                bestDist = dist;
+                best = new SnapPreview(snapPt, dragged.Radius, IsUpgradeToThreeTier: true);
+            }
+        }
+        if (best.HasValue) return best;
+
         foreach (var other in Snowballs)
         {
             if (other.Id == dragged.Id || other.IsGrabbed) continue;
-            double expectedY = other.Y + (other.Radius + dragged.Radius) * 0.78;
+            double expectedY = other.Y + (other.Radius + dragged.Radius) * 0.76;
             double dist = Hypot(dragged.X - other.X, dragged.Y - expectedY);
-            if (dist <= other.Radius + dragged.Radius + 24 && dist < bestDist)
+            if (dist <= other.Radius + dragged.Radius + 28 && dist < bestDist)
             {
                 bestDist = dist;
                 best = new SnapPreview(new Point(other.X, expectedY), dragged.Radius, IsUpgradeToThreeTier: false);
@@ -1473,22 +1548,27 @@ public sealed class SnowWorld
         if (ballIndex < 0 || ballIndex >= Snowballs.Count) return false;
         var ball = Snowballs[ballIndex];
 
+        Snowman? bestMan = null;
+        double bestManDist = double.PositiveInfinity;
         foreach (var man in Snowmen)
         {
-            if (man.TierCount != 2 || man.IsGrabbed) continue;
-            var snapPt = man.TopSnapPoint();
-            if (Hypot(ball.X - snapPt.X, ball.Y - snapPt.Y) <= man.HeadTier.Radius + ball.Radius + 26 &&
-                ball.Radius <= man.HeadTier.Radius * 1.25)
+            if (man.IsGrabbed) continue;
+            var snapPt = new Point(man.X, man.Y + man.HeadTier.CenterOffsetY + (man.HeadTier.Radius + ball.Radius) * 0.76);
+            double dist = Hypot(ball.X - snapPt.X, ball.Y - snapPt.Y);
+            if (dist <= man.HeadTier.Radius + ball.Radius + 30 && dist < bestManDist)
             {
-                Snowballs.RemoveAt(ballIndex);
-                man.AddThirdTier(ball.Radius, _rng);
-                Audio?.PlaySnowmanChime();
-                SpawnCelebrationSparkles(new Point(man.X, man.Y + man.TotalHeight * 0.78), 16);
-                return true;
+                bestManDist = dist;
+                bestMan = man;
             }
         }
-
-        if (Snowmen.Count >= MaxSnowmen) return false;
+        if (bestMan != null)
+        {
+            Snowballs.RemoveAt(ballIndex);
+            bestMan.AddTier(ball.Radius, _rng);
+            Audio?.PlaySnowmanChime();
+            SpawnCelebrationSparkles(new Point(bestMan.X, bestMan.Y + bestMan.TotalHeight * 0.82), 16);
+            return true;
+        }
 
         int candidateIdx = -1;
         double bestDist = double.PositiveInfinity;
@@ -1496,9 +1576,9 @@ public sealed class SnowWorld
         {
             if (i == ballIndex || Snowballs[i].IsGrabbed) continue;
             var other = Snowballs[i];
-            double expectedY = other.Y + (other.Radius + ball.Radius) * 0.78;
+            double expectedY = other.Y + (other.Radius + ball.Radius) * 0.76;
             double dist = Hypot(ball.X - other.X, ball.Y - expectedY);
-            if (dist <= other.Radius + ball.Radius + 24 && dist < bestDist)
+            if (dist <= other.Radius + ball.Radius + 28 && dist < bestDist)
             {
                 bestDist = dist;
                 candidateIdx = i;
@@ -1510,7 +1590,7 @@ public sealed class SnowWorld
             var other = Snowballs[candidateIdx];
             var baseBall = other.Y <= ball.Y ? other : ball;
             var topBall = other.Y <= ball.Y ? ball : other;
-            double[] radii = { Math.Max(baseBall.Radius, topBall.Radius), Math.Min(baseBall.Radius, topBall.Radius) };
+            double[] radii = { baseBall.Radius, topBall.Radius };
 
             var man = new Snowman(
                 baseBall.X,
@@ -1569,8 +1649,7 @@ public sealed class SnowWorld
                 }
 
                 bool verticalStack = Math.Abs(dy) > Math.Abs(dx) * 0.85;
-                if (verticalStack && relSpeed < 220 && a.MergeCooldown <= 0 && b.MergeCooldown <= 0 &&
-                    Snowmen.Count + newSnowmen.Count < MaxSnowmen)
+                if (verticalStack && relSpeed < 220 && a.MergeCooldown <= 0 && b.MergeCooldown <= 0)
                 {
                     var lower = a.Y < b.Y ? a : b;
                     var upper = a.Y < b.Y ? b : a;
@@ -1581,7 +1660,7 @@ public sealed class SnowWorld
                         var man = new Snowman(
                             lower.X,
                             lower.Y - lower.Radius * 0.9,
-                            new[] { Math.Max(lower.Radius, upper.Radius), Math.Min(lower.Radius, upper.Radius) },
+                            new[] { lower.Radius, upper.Radius },
                             lower.AttachedSurfaceId,
                             _rng
                         ) { IsGrounded = true };
@@ -1621,17 +1700,16 @@ public sealed class SnowWorld
                 if (man.IsGrabbed || menToRemove.Contains(man.Id)) continue;
                 double speed = Hypot(ball.Vx, ball.Vy);
 
-                if (man.TierCount == 2 && speed < 230 && ball.MergeCooldown <= 0)
+                if (speed < 230 && ball.MergeCooldown <= 0)
                 {
-                    var topPt = man.TopSnapPoint();
-                    if (Hypot(ball.X - topPt.X, ball.Y - topPt.Y) < man.HeadTier.Radius + ball.Radius + 10 &&
-                        ball.Y > man.Y + man.HeadTier.CenterOffsetY &&
-                        ball.Radius <= man.HeadTier.Radius * 1.25)
+                    var topPt = new Point(man.X, man.Y + man.HeadTier.CenterOffsetY + (man.HeadTier.Radius + ball.Radius) * 0.76);
+                    if (Hypot(ball.X - topPt.X, ball.Y - topPt.Y) < man.HeadTier.Radius + ball.Radius + 14 &&
+                        ball.Y > man.Y + man.HeadTier.CenterOffsetY)
                     {
                         ballsToRemove.Add(ball.Id);
-                        man.AddThirdTier(ball.Radius, _rng);
+                        man.AddTier(ball.Radius, _rng);
                         Audio?.PlaySnowmanChime();
-                        SpawnCelebrationSparkles(new Point(man.X, man.Y + man.TotalHeight * 0.78), 16);
+                        SpawnCelebrationSparkles(new Point(man.X, man.Y + man.TotalHeight * 0.82), 16);
                         break;
                     }
                 }
@@ -1758,7 +1836,8 @@ public sealed class SnowWorld
 
     private void SpawnBurst(double x, double y, double vx, double vy, double radius, double life, bool canDeposit)
     {
-        if (BurstParticles.Count >= MaxBurstParticles) BurstParticles.RemoveAt(0);
+        if (_currentMaxBurstParticles < int.MaxValue && BurstParticles.Count >= _currentMaxBurstParticles)
+            BurstParticles.RemoveAt(0);
         BurstParticles.Add(new BurstParticle
         {
             X = x,
